@@ -421,22 +421,62 @@ pub unsafe fn toggle_maximize(raw: isize) {
     }
 }
 
-/// Bring a window to the foreground, or minimize it if it's already in front
-/// (click-to-toggle, like the taskbar). Uses AttachThreadInput to defeat the
-/// foreground-lock that would otherwise just flash the taskbar button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleWindowClickAction {
+    Restore,
+    Minimize,
+    Focus,
+}
+
+pub fn single_window_click_action(is_iconic: bool, is_foreground: bool) -> SingleWindowClickAction {
+    if is_iconic {
+        SingleWindowClickAction::Restore
+    } else if is_foreground {
+        SingleWindowClickAction::Minimize
+    } else {
+        SingleWindowClickAction::Focus
+    }
+}
+
+pub unsafe fn window_is_foreground_target(hwnd: HWND, fg: HWND) -> bool {
+    if fg.is_invalid() || hwnd.is_invalid() {
+        return false;
+    }
+    fg == hwnd
+        || GetAncestor(fg, GA_ROOT) == hwnd
+        || GetAncestor(fg, GA_ROOTOWNER) == hwnd
+        || GetWindow(fg, GW_OWNER) == Ok(hwnd)
+        || IsChild(hwnd, fg).as_bool()
+}
+
+/// Bring a window to the foreground (restoring it if minimized). Uses
+/// AttachThreadInput to defeat the foreground-lock that would otherwise just
+/// flash the taskbar button.
 pub unsafe fn activate(raw: isize) -> bool {
     let hwnd = hwnd_from(raw);
     if !IsWindow(hwnd).as_bool() {
         return false;
     }
-    if IsIconic(hwnd).as_bool() {
-        return force_foreground(hwnd, true);
+    force_foreground(hwnd, IsIconic(hwnd).as_bool())
+}
+
+/// Toggle a single running window from a Dock click: restore if minimized,
+/// minimize if currently foreground, otherwise bring it forward.
+pub unsafe fn toggle_single_window(raw: isize) -> bool {
+    let hwnd = hwnd_from(raw);
+    if !IsWindow(hwnd).as_bool() {
+        return false;
     }
-    if GetForegroundWindow() == hwnd {
-        minimize_foreground(hwnd);
-        return true;
+    let is_iconic = IsIconic(hwnd).as_bool();
+    let is_fg = window_is_foreground_target(hwnd, GetForegroundWindow());
+    match single_window_click_action(is_iconic, is_fg) {
+        SingleWindowClickAction::Restore => force_foreground(hwnd, true),
+        SingleWindowClickAction::Minimize => {
+            minimize_foreground(hwnd);
+            true
+        }
+        SingleWindowClickAction::Focus => force_foreground(hwnd, false),
     }
-    force_foreground(hwnd, false)
 }
 
 /// Dock-specific activation uses the native DWM minimize/restore path. Keeping foreign
@@ -811,5 +851,25 @@ mod tests {
     fn foreground_minimize_falls_back_when_showwindow_does_not_iconify() {
         assert!(needs_syscommand_minimize_fallback(false));
         assert!(!needs_syscommand_minimize_fallback(true));
+    }
+
+    #[test]
+    fn single_window_click_toggles_minimize_and_restore() {
+        assert_eq!(
+            single_window_click_action(true, false),
+            SingleWindowClickAction::Restore
+        );
+        assert_eq!(
+            single_window_click_action(true, true),
+            SingleWindowClickAction::Restore
+        );
+        assert_eq!(
+            single_window_click_action(false, true),
+            SingleWindowClickAction::Minimize
+        );
+        assert_eq!(
+            single_window_click_action(false, false),
+            SingleWindowClickAction::Focus
+        );
     }
 }

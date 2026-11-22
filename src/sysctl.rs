@@ -19,7 +19,10 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::NetworkManagement::WiFi::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
-use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Power::{
+    GetSystemPowerStatus, SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+    EXECUTION_STATE, SYSTEM_POWER_STATUS,
+};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Variant::VT_LPWSTR;
@@ -432,6 +435,15 @@ impl<T> Drop for WlanMemory<T> {
     }
 }
 
+/// Read the interface state for the Control card without starting a Wi-Fi scan.
+pub fn wifi_connected() -> Option<bool> {
+    unsafe {
+        let client = open_wlan_client().ok()?;
+        let interface = first_wifi_interface(client.handle).ok()??;
+        Some(interface.isState == wlan_interface_state_connected)
+    }
+}
+
 pub fn wifi_networks() -> WifiNetworks {
     unsafe {
         match wifi_networks_inner() {
@@ -793,7 +805,7 @@ unsafe fn bluetooth_devices_inner() -> BluetoothResult<BluetoothDevices> {
             available: false,
             radio_name: None,
             devices: Vec::new(),
-            status: Some("No Bluetooth adapter detected".to_string()),
+            status: Some("未检测到蓝牙适配器".to_string()),
         });
     };
 
@@ -902,7 +914,7 @@ unsafe fn input_methods_inner() -> InputMethods {
         let method = input_method_from_hkl(current, true);
         return InputMethods {
             methods: method.into_iter().collect(),
-            status: Some("Only the current input method was detected".to_string()),
+            status: Some("仅检测到当前输入法".to_string()),
         };
     }
     let mut hkls = vec![HKL::default(); count as usize];
@@ -1124,4 +1136,125 @@ unsafe fn tap_with_win(vk: VIRTUAL_KEY) {
 /// Cycle the input method / keyboard layout (Win+Space), the system shortcut.
 pub fn switch_input_method() {
     unsafe { tap_with_win(VK_SPACE) }
+}
+
+const VOLUME_STEP_PER_NOTCH: f32 = 0.04;
+
+/// Adjust a normalized master-volume scalar (`0.0..=1.0`) from a Win32 `WM_MOUSEWHEEL` delta.
+pub fn adjust_volume_level(current: f32, wheel_delta: i16) -> f32 {
+    if wheel_delta == 0 {
+        return current.clamp(0.0, 1.0);
+    }
+    let step = (f32::from(wheel_delta) / 120.0) * VOLUME_STEP_PER_NOTCH;
+    (current + step).clamp(0.0, 1.0)
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum KeepAwakeMode {
+    #[default]
+    FollowAgent,
+    Manual,
+    Off,
+}
+
+impl KeepAwakeMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            KeepAwakeMode::FollowAgent => KeepAwakeMode::Manual,
+            KeepAwakeMode::Manual => KeepAwakeMode::Off,
+            KeepAwakeMode::Off => KeepAwakeMode::FollowAgent,
+        }
+    }
+}
+
+pub fn should_keep_awake(mode: KeepAwakeMode, has_running_track_b: bool) -> bool {
+    match mode {
+        KeepAwakeMode::FollowAgent => has_running_track_b,
+        KeepAwakeMode::Manual => true,
+        KeepAwakeMode::Off => false,
+    }
+}
+
+/// Prevent system sleep while keeping display idle/turn-off behaviour untouched.
+pub fn execution_state_flags(active: bool) -> EXECUTION_STATE {
+    if active {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    }
+}
+
+/// Per-thread sleep-inhibition guard; must live on the Dock UI thread so acquire
+/// and release always happen on the same Win32 thread.
+#[derive(Default)]
+pub struct ExecutionStateGuard {
+    active: bool,
+}
+
+impl ExecutionStateGuard {
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn set_active(&mut self, active: bool) -> bool {
+        if self.is_active() == active {
+            return false;
+        }
+        let previous = unsafe { SetThreadExecutionState(execution_state_flags(active)) };
+        if previous != EXECUTION_STATE(0) || !active {
+            self.active = active;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for ExecutionStateGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _ = SetThreadExecutionState(execution_state_flags(false));
+            }
+            self.active = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Power::ES_DISPLAY_REQUIRED;
+
+    #[test]
+    fn volume_wheel_steps_clamped_and_handles_fractional_deltas() {
+        assert!((adjust_volume_level(0.50, 120) - 0.54).abs() < 1e-5);
+        assert!((adjust_volume_level(0.50, -120) - 0.46).abs() < 1e-5);
+        assert!((adjust_volume_level(0.50, 60) - 0.52).abs() < 1e-5);
+        assert_eq!(adjust_volume_level(0.98, 120), 1.0);
+        assert_eq!(adjust_volume_level(0.02, -120), 0.0);
+        assert_eq!(adjust_volume_level(0.42, 0), 0.42);
+    }
+
+    #[test]
+    fn keep_awake_policy_distinguishes_follow_manual_and_off() {
+        assert!(!should_keep_awake(KeepAwakeMode::FollowAgent, false));
+        assert!(should_keep_awake(KeepAwakeMode::FollowAgent, true));
+        assert!(should_keep_awake(KeepAwakeMode::Manual, false));
+        assert!(should_keep_awake(KeepAwakeMode::Manual, true));
+        assert!(!should_keep_awake(KeepAwakeMode::Off, false));
+        assert!(!should_keep_awake(KeepAwakeMode::Off, true));
+
+        assert_eq!(KeepAwakeMode::FollowAgent.cycle(), KeepAwakeMode::Manual);
+        assert_eq!(KeepAwakeMode::Manual.cycle(), KeepAwakeMode::Off);
+        assert_eq!(KeepAwakeMode::Off.cycle(), KeepAwakeMode::FollowAgent);
+    }
+
+    #[test]
+    fn execution_state_only_inhibits_system_sleep_never_display_sleep() {
+        let on = execution_state_flags(true);
+        assert_eq!(on, ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        assert_eq!(on & ES_DISPLAY_REQUIRED, EXECUTION_STATE(0));
+        assert_eq!(execution_state_flags(false), ES_CONTINUOUS);
+    }
 }

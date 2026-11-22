@@ -152,13 +152,20 @@ try {
 }
 if ($artifactAclExit -ne 0) {
     $labelInfo = (& $artifactAclTool $FinalExe 2>&1) -join "`n"
-    $groupInfo = (& (Join-Path $env:SystemRoot 'System32\whoami.exe') /groups 2>&1) -join "`n"
-    $hasLowOrUntrustedFileLabel = $labelInfo -match 'Mandatory Label\\(Low|Untrusted) Mandatory Level'
-    $isMediumOrHigherProcess = $groupInfo -match 'S-1-16-(8192|12288|16384)\b'
-    if ($hasLowOrUntrustedFileLabel -or -not $isMediumOrHigherProcess) {
+    if ($LASTEXITCODE -ne 0) {
         throw "Could not set Medium integrity on FeatherDock.exe: $artifactAclOutput"
     }
-    Write-Host '==> icacls /setintegritylevel M skipped (no WRITE_OWNER); verified Medium+ process & non-Low file label' -ForegroundColor DarkYellow
+    if ($labelInfo -match 'Mandatory Label\\Medium Mandatory Level:\(') {
+        Write-Host '==> Verified existing Medium integrity on FeatherDock.exe.' -ForegroundColor DarkYellow
+    } else {
+        $groupInfo = (& (Join-Path $env:SystemRoot 'System32\whoami.exe') /groups 2>&1) -join "`n"
+        $hasLowOrUntrustedFileLabel = $labelInfo -match 'Mandatory Label\\(Low|Untrusted) Mandatory Level'
+        $isMediumOrHigherProcess = $groupInfo -match 'S-1-16-(8192|12288|16384)\b'
+        if ($hasLowOrUntrustedFileLabel -or -not $isMediumOrHigherProcess) {
+            throw "Could not set Medium integrity on FeatherDock.exe: $artifactAclOutput"
+        }
+        Write-Host '==> icacls /setintegritylevel M skipped (no WRITE_OWNER); verified Medium+ process & non-Low file label' -ForegroundColor DarkYellow
+    }
 }
 if (-not $Stage) { Remove-StrayExes }
 

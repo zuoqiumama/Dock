@@ -72,6 +72,7 @@ impl Glass {
         width: u32,
         height: u32,
         shared: Option<(&ID3D11Device, &ID2D1Device)>,
+        backdrop: bool,
     ) -> Result<Glass> {
         let (d3d, d2device) = match shared {
             Some((d3d, d2device)) => (d3d.clone(), d2device.clone()),
@@ -122,7 +123,9 @@ impl Glass {
         bind_target(&dc, &swapchain)?;
 
         Ok(Glass {
-            backdrop: crate::backdrop::Backdrop::try_new(hwnd),
+            backdrop: backdrop
+                .then(|| crate::backdrop::Backdrop::try_new(hwnd))
+                .flatten(),
             _d3d: d3d,
             dc,
             swapchain,

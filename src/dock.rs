@@ -305,10 +305,36 @@ pub struct Dock {
     last: Instant,
     resume_pending: bool,
     pub shimmer_phase: Option<f32>,
+    pub edge_glow: Option<AgentState>,
+    pub collapsed_strip: bool,
+    pub strip_h: f32,
 }
 
 pub fn effective_bottom_gap(style: DockStyle, preferences: crate::settings::Layout) -> f32 {
     style.effective_bottom_gap(preferences.bottom_gap)
+}
+
+/// Highest-priority collapsed-edge glow state (`Waiting > Error > Running`).
+/// `Done` and `Idle` stay completely invisible; Do Not Disturb and fullscreen
+/// suppression always hide the glow strip.
+pub fn compute_edge_glow(
+    agent_zone_enabled: bool,
+    do_not_disturb: bool,
+    fullscreen_suppressed: bool,
+    states: impl IntoIterator<Item = AgentState>,
+) -> Option<AgentState> {
+    if !agent_zone_enabled || do_not_disturb || fullscreen_suppressed {
+        return None;
+    }
+    states
+        .into_iter()
+        .filter(|state| {
+            matches!(
+                state,
+                AgentState::Waiting | AgentState::Error | AgentState::Running
+            )
+        })
+        .max()
 }
 
 /// Window size (device px) needed to fit every slot at full magnification PLUS the
@@ -468,11 +494,24 @@ impl Dock {
             last: Instant::now(),
             resume_pending: false,
             shimmer_phase: None,
+            edge_glow: None,
+            collapsed_strip: false,
+            strip_h: (6.0 * dpi).round().max(4.0),
         }
     }
 
     pub fn effective_bottom_gap(&self) -> f32 {
         effective_bottom_gap(self.style, self.preferences)
+    }
+
+    pub fn live_agent_states(&self) -> impl Iterator<Item = AgentState> + '_ {
+        self.items.iter().enumerate().filter_map(|(i, item)| {
+            self.slots
+                .get(i)
+                .is_some_and(|s| s.presence_target > 0.0)
+                .then(|| item.agent.as_ref().map(|a| a.state))
+                .flatten()
+        })
     }
 
     pub fn has_running_agent(&self) -> bool {
@@ -1991,5 +2030,42 @@ mod layout_regression_tests {
         dock.reconcile(vec![start(), item(ItemRole::Control, None, None)]);
         assert_eq!(dock.hovered_idx, Some(0));
         assert_eq!(dock.pressed_idx, None);
+    }
+
+    #[test]
+    fn edge_glow_follows_waiting_error_running_priority_and_respects_dnd_and_fullscreen() {
+        assert_eq!(
+            compute_edge_glow(true, false, false, [AgentState::Idle, AgentState::Done]),
+            None
+        );
+        assert_eq!(
+            compute_edge_glow(true, false, false, [AgentState::Done, AgentState::Running]),
+            Some(AgentState::Running)
+        );
+        assert_eq!(
+            compute_edge_glow(true, false, false, [AgentState::Running, AgentState::Error]),
+            Some(AgentState::Error)
+        );
+        assert_eq!(
+            compute_edge_glow(
+                true,
+                false,
+                false,
+                [AgentState::Running, AgentState::Error, AgentState::Waiting]
+            ),
+            Some(AgentState::Waiting)
+        );
+        assert_eq!(
+            compute_edge_glow(true, true, false, [AgentState::Waiting]),
+            None
+        );
+        assert_eq!(
+            compute_edge_glow(true, false, true, [AgentState::Waiting]),
+            None
+        );
+        assert_eq!(
+            compute_edge_glow(false, false, false, [AgentState::Waiting]),
+            None
+        );
     }
 }

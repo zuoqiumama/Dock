@@ -295,6 +295,26 @@ impl ThemePreset {
         }
     }
 
+    /// The drawer and control center need a solid reading surface at rest.
+    pub fn panel_card(self) -> SurfaceTheme {
+        let mut surface = self.surface();
+        surface.alpha = 1.0;
+        surface.backdrop = false;
+        if self == Self::Glass {
+            surface.rgb = rgb8(251, 248, 241);
+            surface.text_rgb = rgb8(39, 41, 35);
+            surface.muted_rgb = rgb8(97, 99, 89);
+            surface.accent_rgb = rgb8(55, 93, 74);
+            surface.border_rgb = rgb8(225, 221, 210);
+            surface.border_alpha = 0.95;
+            surface.hover_rgb = rgb8(55, 93, 74);
+            surface.hover_alpha = 0.10;
+            surface.selected_alpha = 0.15;
+            surface.radius = 22.0;
+        }
+        surface
+    }
+
     pub fn agent_palette(self) -> AgentTheme {
         match self {
             ThemePreset::Glass => AgentTheme {

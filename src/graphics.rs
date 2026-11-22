@@ -579,7 +579,7 @@ impl Gpu {
             self.glyph_px = glyph_px;
         }
         let frame = dock.frame();
-        let wants_backdrop = dock.style.uses_backdrop(dock.theme);
+        let wants_backdrop = !dock.collapsed_strip && dock.style.uses_backdrop(dock.theme);
         let radius = dock.style.corner_radius(&dock.theme.visual()) * dock.dpi;
         let bounds = if dock.style == DockStyle::Shelf {
             (

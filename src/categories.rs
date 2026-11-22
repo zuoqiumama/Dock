@@ -21,9 +21,7 @@ pub struct Categories {
 }
 
 impl Categories {
-    /// Index of the category that currently owns `key`, if any. (Query helper used by
-    /// tests and available to callers; the drawer drives membership via `move_item`.)
-    #[allow(dead_code)]
+    /// Index of the category that currently owns `key`, if any.
     pub fn category_of(&self, key: &str) -> Option<usize> {
         self.categories
             .iter()

@@ -17,18 +17,53 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::agent_state::{self, AgentSession, AgentState, SessionSource};
+
 const ID_EDIT: usize = 4301;
 const ID_LIST: usize = 4302;
 const MAX_RESULTS: usize = 18;
 const PALETTE_SUBCLASS_ID: usize = 1;
 pub(crate) const WM_ENTRIES_READY: u32 = WM_APP + 0x40;
+pub const WM_AGENT_PALETTE_ACTION: u32 = WM_APP + 0x54;
 
 static PALETTE_HWND: AtomicIsize = AtomicIsize::new(0);
+static PENDING_AGENT_ACTION: std::sync::Mutex<Option<AgentPaletteRequest>> =
+    std::sync::Mutex::new(None);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AgentPaletteRequest {
+    Session {
+        agent_id: String,
+        session_id: String,
+    },
+    NextAttention,
+}
+
+pub fn take_agent_action() -> Option<AgentPaletteRequest> {
+    PENDING_AGENT_ACTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandAction {
     OpenPath(String),
     ActivateWindow(isize),
+    ActivateAgentSession {
+        agent_id: String,
+        session_id: String,
+    },
+    ActivateNextAgentAttention,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AgentEntryMeta {
+    state: AgentState,
+    updated_at: u64,
+    next_attention: bool,
+    agent_name: String,
+    project: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,6 +75,7 @@ pub struct CommandEntry {
     history_key: String,
     aliases: Vec<String>,
     used: u64,
+    agent: Option<AgentEntryMeta>,
 }
 
 impl CommandEntry {
@@ -52,6 +88,7 @@ impl CommandEntry {
             history_key: crate::app_identity::cached_launch_key(&path),
             aliases: Vec::new(),
             used: 0,
+            agent: None,
             action: CommandAction::OpenPath(path),
         }
     }
@@ -65,8 +102,115 @@ impl CommandEntry {
             history_key: String::new(),
             aliases: Vec::new(),
             used: 0,
+            agent: None,
         }
     }
+
+    fn agent_session(session: &AgentSession) -> CommandEntry {
+        let state = session.state;
+        let mut aliases = agent_session_aliases(session);
+        aliases.push(format!("agent {}", session.agent));
+        CommandEntry {
+            label: session.title.clone(),
+            detail: format!(
+                "{} · {} · {}",
+                agent_state::display_name(&session.agent),
+                state.label_en(),
+                session.cwd.as_deref().unwrap_or("")
+            ),
+            action: CommandAction::ActivateAgentSession {
+                agent_id: session.agent.clone(),
+                session_id: session.session_id.clone(),
+            },
+            action_id: format!("agent-session:{}:{}", session.agent, session.session_id),
+            history_key: String::new(),
+            aliases,
+            used: 0,
+            agent: Some(AgentEntryMeta {
+                state,
+                updated_at: session.updated_at,
+                next_attention: false,
+                agent_name: agent_state::display_name(&session.agent),
+                project: session.cwd.as_deref().and_then(project_name),
+            }),
+        }
+    }
+
+    fn next_agent_attention(target: &AgentSession, count: usize) -> CommandEntry {
+        let mut entry = CommandEntry::agent_session(target);
+        entry.label = format!("处理下一个待办 · {}", target.title);
+        entry.detail = format!("{count} 项待处理 · 跳转到最高优先级会话");
+        entry.action = CommandAction::ActivateNextAgentAttention;
+        entry.action_id = "agent-attention-next".to_string();
+        entry.aliases.extend(
+            ["待处理", "待我处理", "下一个待办", "next", "attention"]
+                .into_iter()
+                .map(str::to_string),
+        );
+        if let Some(meta) = entry.agent.as_mut() {
+            meta.next_attention = true;
+        }
+        entry
+    }
+}
+
+fn project_name(cwd: &str) -> Option<String> {
+    agent_state::project_name(cwd)
+}
+
+fn agent_session_aliases(session: &AgentSession) -> Vec<String> {
+    let mut aliases = vec![
+        session.agent.clone(),
+        agent_state::display_name(&session.agent),
+        session.state.label_en().to_string(),
+        session.state.label_zh().to_string(),
+    ];
+    if agent_state::attention_rank(session.state).is_some() {
+        aliases.extend(["待处理", "待我处理", "attention"].map(str::to_string));
+    }
+    if session.state == AgentState::Running {
+        aliases.push("正在运行".to_string());
+    }
+    if let Some(cwd) = session.cwd.as_deref() {
+        aliases.push(cwd.to_string());
+        if let Some(project) = std::path::Path::new(cwd)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        {
+            aliases.push(project);
+        }
+    }
+    aliases
+}
+
+/// Build a bounded, presentation-only snapshot. Actions carry only stable
+/// session identity; main re-resolves the live target before activation.
+fn agent_command_entries(sessions: &[AgentSession]) -> Vec<CommandEntry> {
+    let mut sessions: Vec<&AgentSession> = sessions
+        .iter()
+        .filter(|session| session.source != SessionSource::Window)
+        .collect();
+    sessions.sort_by(|a, b| agent_state::compare_attention_sessions(a, b));
+    let attention_count = sessions
+        .iter()
+        .filter(|session| agent_state::is_attention_state(session.state))
+        .count();
+    let mut entries = Vec::with_capacity(sessions.len() + usize::from(attention_count > 0));
+    if let Some(target) = sessions.first().filter(|_| attention_count > 0) {
+        entries.push(CommandEntry::next_agent_attention(target, attention_count));
+    }
+    entries.extend(sessions.into_iter().map(CommandEntry::agent_session));
+    entries
+}
+
+fn empty_query_rank(entry: &CommandEntry) -> u8 {
+    entry.agent.as_ref().map_or(10, |meta| {
+        if meta.next_attention {
+            0
+        } else {
+            agent_state::attention_rank(meta.state).map_or(10, |rank| rank.saturating_add(1))
+        }
+    })
 }
 
 pub fn matches_query(entry: &CommandEntry, query: &str) -> bool {
@@ -85,14 +229,31 @@ fn score(entry: &CommandEntry, query: &str) -> i32 {
 }
 
 pub fn filter_entries(entries: &[CommandEntry], query: &str, limit: usize) -> Vec<CommandEntry> {
+    let empty_query = query.trim().is_empty();
     let mut matches: Vec<CommandEntry> = entries
         .iter()
-        .filter(|entry| matches_query(entry, query))
+        .filter(|entry| {
+            matches_query(entry, query)
+                && (!empty_query
+                    || entry
+                        .agent
+                        .as_ref()
+                        .is_none_or(|meta| agent_state::attention_rank(meta.state).is_some()))
+        })
         .cloned()
         .collect();
     matches.sort_by(|a, b| {
-        score(a, query)
-            .cmp(&score(b, query))
+        let priority = if empty_query {
+            empty_query_rank(a).cmp(&empty_query_rank(b)).then_with(|| {
+                let a_time = a.agent.as_ref().map_or(0, |meta| meta.updated_at);
+                let b_time = b.agent.as_ref().map_or(0, |meta| meta.updated_at);
+                b_time.cmp(&a_time)
+            })
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        priority
+            .then_with(|| score(a, query).cmp(&score(b, query)))
             .then_with(|| b.used.cmp(&a.used))
             .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
     });
@@ -101,9 +262,11 @@ pub fn filter_entries(entries: &[CommandEntry], query: &str, limit: usize) -> Ve
 }
 
 struct Palette {
+    owner: HWND,
     edit: HWND,
     list: HWND,
     entries: Vec<CommandEntry>,
+    agent_entries: Vec<CommandEntry>,
     filtered: Vec<CommandEntry>,
     bg: HBRUSH,
     font: HFONT,
@@ -406,10 +569,19 @@ unsafe fn refresh_list(state: &mut Palette, preserve_selection: bool) {
     state.filtered = filtered;
     SendMessageW(state.list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
     for entry in &state.filtered {
-        let kind = if matches!(entry.action, CommandAction::ActivateWindow(_)) {
-            "切换窗口"
+        let kind = if entry.agent.as_ref().is_some_and(|meta| meta.next_attention) {
+            "Agent · 待处理".to_string()
+        } else if let Some(meta) = entry.agent.as_ref() {
+            let project = meta
+                .project
+                .as_deref()
+                .map(|project| format!(" · {project}"))
+                .unwrap_or_default();
+            format!("{} · {}{}", meta.agent_name, meta.state.label_en(), project)
+        } else if matches!(entry.action, CommandAction::ActivateWindow(_)) {
+            "切换窗口".to_string()
         } else {
-            "打开"
+            "打开".to_string()
         };
         let text = wide_nul(&format!("{}   · {}", entry.label, kind));
         SendMessageW(
@@ -436,7 +608,16 @@ unsafe fn refresh_list(state: &mut Palette, preserve_selection: bool) {
     }
 }
 
-unsafe fn run_entry(entry: &CommandEntry) {
+unsafe fn post_agent_action(owner: HWND, request: AgentPaletteRequest) {
+    *PENDING_AGENT_ACTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(request);
+    if !owner.is_invalid() {
+        let _ = PostMessageW(owner, WM_AGENT_PALETTE_ACTION, WPARAM(0), LPARAM(0));
+    }
+}
+
+unsafe fn run_entry(owner: HWND, entry: &CommandEntry) {
     remember(entry.history_key.clone());
     match &entry.action {
         CommandAction::OpenPath(path) => {
@@ -453,6 +634,21 @@ unsafe fn run_entry(entry: &CommandEntry) {
         CommandAction::ActivateWindow(hwnd) => {
             let _ = crate::windows_list::activate(*hwnd);
         }
+        CommandAction::ActivateAgentSession {
+            agent_id,
+            session_id,
+        } => {
+            post_agent_action(
+                owner,
+                AgentPaletteRequest::Session {
+                    agent_id: agent_id.clone(),
+                    session_id: session_id.clone(),
+                },
+            );
+        }
+        CommandAction::ActivateNextAgentAttention => {
+            post_agent_action(owner, AgentPaletteRequest::NextAttention);
+        }
     }
 }
 
@@ -460,7 +656,7 @@ unsafe fn activate_selection(hwnd: HWND, state: &Palette) {
     let sel = SendMessageW(state.list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
     if sel >= 0 {
         if let Some(entry) = state.filtered.get(sel as usize) {
-            run_entry(entry);
+            run_entry(state.owner, entry);
             let _ = DestroyWindow(hwnd);
         }
     }
@@ -595,7 +791,28 @@ pub unsafe fn desktop_ready() {
     }
 }
 
-pub unsafe fn toggle(owner: HWND) {
+pub unsafe fn is_open() -> bool {
+    let hwnd = HWND(PALETTE_HWND.load(Ordering::Relaxed) as *mut c_void);
+    IsWindow(hwnd).as_bool()
+}
+
+pub unsafe fn update_agent_sessions(sessions: Vec<AgentSession>) {
+    let hwnd = HWND(PALETTE_HWND.load(Ordering::Relaxed) as *mut c_void);
+    if !IsWindow(hwnd).as_bool() {
+        return;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Palette;
+    if ptr.is_null() {
+        return;
+    }
+    let state = &mut *ptr;
+    state.agent_entries = agent_command_entries(&sessions);
+    state.entries.retain(|entry| entry.agent.is_none());
+    state.entries.extend(state.agent_entries.clone());
+    refresh_list(state, true);
+}
+
+pub unsafe fn toggle(owner: HWND, agent_sessions: Vec<AgentSession>) {
     let existing = PALETTE_HWND.load(Ordering::Relaxed);
     if existing != 0 {
         let hwnd = HWND(existing as *mut c_void);
@@ -604,7 +821,7 @@ pub unsafe fn toggle(owner: HWND) {
             return;
         }
     }
-    open(owner);
+    open(owner, agent_sessions);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -652,7 +869,7 @@ fn palette_layout(client_width: i32, client_height: i32, dpi_scale: f32) -> Pale
     }
 }
 
-unsafe fn open(owner: HWND) {
+unsafe fn open(owner: HWND, agent_sessions: Vec<AgentSession>) {
     let instance: HINSTANCE = match GetModuleHandleW(None) {
         Ok(module) => module.into(),
         Err(_) => return,
@@ -797,10 +1014,13 @@ unsafe fn open(owner: HWND) {
         PCWSTR::null(),
     );
 
+    let agent_entries = agent_command_entries(&agent_sessions);
     let mut state = Box::new(Palette {
+        owner,
         edit,
         list,
-        entries: Vec::new(),
+        entries: agent_entries.clone(),
+        agent_entries,
         filtered: Vec::new(),
         bg,
         font,
@@ -826,6 +1046,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let state = &mut *ptr;
                 if let Some(entries) = state.pending.as_ref().and_then(|rx| rx.try_recv().ok()) {
                     state.entries = entries;
+                    state.entries.extend(state.agent_entries.clone());
                     state.pending = None;
                     refresh_list(state, true);
                 }
@@ -1286,5 +1507,117 @@ mod search_regression_tests {
         }
         assert_eq!(palette_layout(840, 630, 1.5).font_height, 20);
         assert!(palette_layout(300, 180, 2.0).font_height < 27);
+    }
+
+    fn agent_entry_session(
+        agent: &str,
+        session_id: &str,
+        title: &str,
+        state: AgentState,
+        updated_at: u64,
+        cwd: Option<&str>,
+    ) -> AgentSession {
+        AgentSession {
+            agent: agent.into(),
+            session_id: session_id.into(),
+            title: title.into(),
+            detail: String::new(),
+            cwd: cwd.map(str::to_string),
+            state,
+            hwnd: Some(42),
+            pid: Some(100),
+            deep_link: Some(format!("{agent}://session/{session_id}")),
+            updated_at,
+            source: SessionSource::File,
+        }
+    }
+
+    #[test]
+    fn agent_sessions_search_title_agent_status_project_and_cwd() {
+        let session = agent_entry_session(
+            "dsh",
+            "session-1",
+            "整理 Dock 路线",
+            AgentState::Waiting,
+            100,
+            Some(r"C:\work\Dock"),
+        );
+        let entry = CommandEntry::agent_session(&session);
+        for query in [
+            "整理",
+            "dsh",
+            "question",
+            "待确认",
+            "待处理",
+            "Dock",
+            r"C:\work\Dock",
+        ] {
+            assert!(matches_query(&entry, query), "query: {query}");
+        }
+        assert!(entry.history_key.is_empty());
+        assert_eq!(entry.action_id, "agent-session:dsh:session-1");
+        assert!(matches!(
+            entry.action,
+            CommandAction::ActivateAgentSession { .. }
+        ));
+    }
+
+    #[test]
+    fn empty_query_is_an_attention_queue_while_explicit_search_finds_other_states() {
+        let sessions = vec![
+            agent_entry_session("dsh", "done", "完成项", AgentState::Done, 400, None),
+            agent_entry_session("codex", "run", "运行项", AgentState::Running, 500, None),
+            agent_entry_session("dsh", "wait", "问题项", AgentState::Waiting, 100, None),
+            agent_entry_session("codex", "error", "异常项", AgentState::Error, 300, None),
+            agent_entry_session("dsh", "idle", "历史项", AgentState::Idle, 600, None),
+        ];
+        let mut entries = agent_command_entries(&sessions);
+        entries.push(CommandEntry::open_path("Chrome", r"C:\Chrome.exe"));
+        assert_eq!(entries[0].action_id, "agent-attention-next");
+        assert!(entries[0].label.contains("问题项"));
+        assert!(entries[0].detail.contains('3'));
+
+        let empty = filter_entries(&entries, "", 20);
+        let labels: Vec<&str> = empty.iter().map(|entry| entry.label.as_str()).collect();
+        assert!(labels[0].starts_with("处理下一个待办"));
+        assert_eq!(&labels[1..4], &["问题项", "异常项", "完成项"]);
+        assert!(!labels.contains(&"运行项"));
+        assert!(!labels.contains(&"历史项"));
+        assert!(labels.contains(&"Chrome"));
+
+        assert_eq!(filter_entries(&entries, "正在运行", 20)[0].label, "运行项");
+        assert_eq!(filter_entries(&entries, "空闲", 20)[0].label, "历史项");
+    }
+
+    #[test]
+    fn next_attention_command_precedes_ascii_and_numeric_session_titles() {
+        for title in ["123", "Fix bug"] {
+            let session =
+                agent_entry_session("dsh", "waiting", title, AgentState::Waiting, 100, None);
+            let entries = agent_command_entries(&[session]);
+            let filtered = filter_entries(&entries, "", 10);
+            assert_eq!(filtered[0].action_id, "agent-attention-next");
+            assert_eq!(filtered[1].label, title);
+        }
+    }
+
+    #[test]
+    fn track_a_rows_and_non_attention_sessions_do_not_create_next_command() {
+        let mut window =
+            agent_entry_session("codex", "hwnd:42", "仅窗口", AgentState::Idle, 0, None);
+        window.source = SessionSource::Window;
+        assert!(agent_command_entries(&[window]).is_empty());
+
+        let running = agent_entry_session(
+            "codex",
+            "running",
+            "后台任务",
+            AgentState::Running,
+            100,
+            None,
+        );
+        let entries = agent_command_entries(&[running]);
+        assert_eq!(entries.len(), 1);
+        assert_ne!(entries[0].action_id, "agent-attention-next");
     }
 }

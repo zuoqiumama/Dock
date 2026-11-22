@@ -65,7 +65,6 @@ pub struct Metrics {
     pub gap_y: f32,
     pub header_h: f32,
     pub section_gap: f32,
-    pub add_h: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -92,7 +91,6 @@ pub struct Band {
 pub struct Layout {
     pub cells: Vec<Cell>,
     pub bands: Vec<Band>,
-    pub add_button: Rect,
     pub content_h: f32,
 }
 
@@ -144,17 +142,10 @@ pub fn compute(sections: &[Section], m: &Metrics) -> Layout {
         });
         y = grid_bottom + m.section_gap;
     }
-    let add_button = Rect {
-        left: m.lpad,
-        top: y,
-        right: m.width - m.lpad,
-        bottom: y + m.add_h,
-    };
     Layout {
         cells,
         bands,
-        add_button,
-        content_h: y + m.add_h,
+        content_h: y,
     }
 }
 
@@ -205,7 +196,6 @@ mod tests {
             gap_y: 0.0,
             header_h: 10.0,
             section_gap: 0.0,
-            add_h: 10.0,
         }
     }
 

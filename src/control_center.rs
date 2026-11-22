@@ -1,5 +1,5 @@
-//! The control center: a frosted-glass popup, GPU-composited to match the dock,
-//! summoned by the dock's right-side Control button. It keeps the common controls
+//! The control center: a native composited card summoned by the dock's Control button.
+//! It keeps the common controls
 //! in-process (volume, audio device choice, battery entry, clock handoff) and hands
 //! the parts that need native Windows credential/device flows to Settings.
 //!
@@ -33,40 +33,38 @@ use crate::sysctl::{self, AudioControl};
 use crate::theme::SurfaceTheme;
 
 // --- layout, in logical px @96dpi (multiplied by dpi for device px) ---
-const PANEL_W: f32 = 340.0;
-const PANEL_H: f32 = 222.0;
-#[cfg(test)]
-const PANEL_AUDIO_H: f32 = 374.0;
-const PANEL_BATTERY_H: f32 = 260.0;
-const PANEL_BLUETOOTH_H: f32 = 270.0;
-const PANEL_INPUT_H: f32 = 292.0;
-const PAD: f32 = 14.0;
-const VOL_TOP: f32 = 16.0;
+const PANEL_W: f32 = 360.0;
+const PANEL_H: f32 = 324.0;
+const MAX_PANEL_H: f32 = 480.0;
+const PANEL_BATTERY_H: f32 = 204.0;
+const WORK_MARGIN: f32 = 8.0;
+const PAD: f32 = 16.0;
+const VOL_TOP: f32 = 46.0;
 const VOL_H: f32 = 32.0;
 const GLYPH_W: f32 = 30.0;
-const AUDIO_BUTTON_TOP: f32 = 56.0;
-const AUDIO_BUTTON_H: f32 = 34.0;
-const BTN_TOP: f32 = 102.0;
-const BTN_H: f32 = 58.0;
-const BTN_GAP: f32 = 10.0;
-const STATUS_H: f32 = 22.0;
+const AUDIO_BUTTON_TOP: f32 = 86.0;
+const AUDIO_BUTTON_H: f32 = 47.0;
+const BTN_TOP: f32 = 141.0;
+const BTN_H: f32 = 68.0;
+const BTN_GAP: f32 = 7.0;
+const AWAKE_BUTTON_TOP: f32 = 217.0;
+const AWAKE_BUTTON_H: f32 = 47.0;
+const STATUS_H: f32 = 24.0;
+const STATUS_VALUE_FONT_SIZE: f32 = 11.5;
+const CLOCK_TEXT_INSET: f32 = 8.0;
 const HEADER_TOP: f32 = 12.0;
 const HEADER_H: f32 = 34.0;
 const SECTION_H: f32 = 22.0;
-const ROW_H: f32 = 38.0;
-const ROW_GAP: f32 = 6.0;
-const AUDIO_CONTENT_TOP: f32 = 58.0;
-const AUDIO_SECTION_GAP: f32 = 14.0;
-const AUDIO_SETTINGS_GAP: f32 = 18.0;
+const ROW_H: f32 = 44.0;
+const ROW_GAP: f32 = 2.0;
+const CONTENT_TOP: f32 = 51.0;
+const AUDIO_SECTION_GAP: f32 = 9.0;
+const AUDIO_SETTINGS_GAP: f32 = 12.0;
 const AUDIO_MAX_ROWS: usize = 3;
-const NETWORK_CONTENT_TOP: f32 = 58.0;
 const NETWORK_MAX_ROWS: usize = 5;
-const NETWORK_SETTINGS_GAP: f32 = 14.0;
-const BLUETOOTH_CONTENT_TOP: f32 = 58.0;
 const BLUETOOTH_MAX_ROWS: usize = 5;
-const INPUT_CONTENT_TOP: f32 = 58.0;
 const INPUT_MAX_ROWS: usize = 5;
-const SIMPLE_PANEL_SETTINGS_GAP: f32 = 14.0;
+const LIST_GAP: f32 = 10.0;
 const ANIM_SECS: f32 = 0.13;
 const WIFI_REFRESH_TIMER: usize = 2;
 const WIFI_REFRESH_INTERVAL_MS: u32 = 450;
@@ -95,6 +93,13 @@ enum PanelView {
     Input,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct KeepAwakeStatus {
+    pub mode: sysctl::KeepAwakeMode,
+    pub active: bool,
+    pub running_agents: usize,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PanelAction {
     None,
@@ -104,6 +109,7 @@ enum PanelAction {
     ShowNetworkPanel,
     ShowBluetoothPanel,
     ShowInputPanel,
+    CycleKeepAwake,
     ShowBatteryPanel,
     RefreshWifi,
     RefreshBluetooth,
@@ -141,16 +147,17 @@ struct Panel {
     material: SurfaceTheme,
     glass: Glass,
     brush: ID2D1SolidColorBrush,
-    emoji: IDWriteTextFormat,
+    icons: IDWriteTextFormat,
     title: IDWriteTextFormat,
     label: IDWriteTextFormat,
     small: IDWriteTextFormat,
-    status_left: IDWriteTextFormat,
     status_right: IDWriteTextFormat,
+    centered: IDWriteTextFormat,
     view: PanelView,
     audio: Option<AudioControl>,
     audio_devices: sysctl::AudioDevices,
     wifi_networks: sysctl::WifiNetworks,
+    wifi_connected: Option<bool>,
     bluetooth_devices: sysctl::BluetoothDevices,
     input_methods: sysctl::InputMethods,
     selected_wifi: Option<usize>,
@@ -166,11 +173,13 @@ struct Panel {
     // render() draws from this snapshot and never queries the system itself.
     vol_level: f32,
     vol_muted: bool,
+    keep_awake: KeepAwakeStatus,
     battery: sysctl::Battery,
     clock: (String, String),
     dpi: f32,
     width: f32,
     height: f32,
+    anchor_bottom: i32,
     hovered: PanelAction,
     dragging: bool,
     reduced_motion: bool,
@@ -183,12 +192,16 @@ struct Layout {
     vol_glyph: D2D_RECT_F,
     vol_row: D2D_RECT_F,
     vol_bar: D2D_RECT_F,
+    vol_value: D2D_RECT_F,
     audio_button: D2D_RECT_F,
     buttons: [D2D_RECT_F; 3],
+    awake_button: D2D_RECT_F,
     status: D2D_RECT_F,
     battery_status: D2D_RECT_F,
     clock_status: D2D_RECT_F,
+    clock_text: D2D_RECT_F,
     back: D2D_RECT_F,
+    battery_summary: D2D_RECT_F,
     battery_saver: D2D_RECT_F,
     power_settings: D2D_RECT_F,
 }
@@ -204,6 +217,7 @@ struct AudioPanelLayout {
 struct NetworkPanelLayout {
     rows: Vec<D2D_RECT_F>,
     password: D2D_RECT_F,
+    password_label: D2D_RECT_F,
     connect: D2D_RECT_F,
     refresh: D2D_RECT_F,
     status: D2D_RECT_F,
@@ -262,6 +276,12 @@ fn panel_size(view: PanelView, dpi: f32) -> (f32, f32) {
     (PANEL_W * dpi, h * dpi)
 }
 
+fn panel_scale(native_dpi: f32, work_width: i32, work_height: i32) -> f32 {
+    native_dpi
+        .min(work_width.max(1) as f32 / (PANEL_W + WORK_MARGIN * 2.0))
+        .min(work_height.max(1) as f32 / (MAX_PANEL_H + WORK_MARGIN * 2.0))
+}
+
 fn panel_size_for_view(
     view: PanelView,
     dpi: f32,
@@ -286,12 +306,18 @@ fn layout(width: f32, height: f32, dpi: f32) -> Layout {
     let s = |v: f32| v * dpi;
     let cl = s(PAD);
     let cr = width - s(PAD);
-    let vol_row = rect(cl, s(VOL_TOP), cr, s(VOL_TOP) + s(VOL_H));
+    let vol_value = rect(cr - s(39.0), s(VOL_TOP), cr, s(VOL_TOP + VOL_H));
     let vol_glyph = rect(cl, s(VOL_TOP), cl + s(GLYPH_W), s(VOL_TOP) + s(VOL_H));
-    let bar_left = cl + s(GLYPH_W) + s(6.0);
+    let vol_row = rect(
+        vol_glyph.right,
+        vol_glyph.top,
+        vol_value.left,
+        vol_value.bottom,
+    );
+    let bar_left = vol_row.left + s(8.0);
     let mid = s(VOL_TOP) + s(VOL_H) / 2.0;
     let bh = s(2.5);
-    let vol_bar = rect(bar_left, mid - bh, cr, mid + bh);
+    let vol_bar = rect(bar_left, mid - bh, vol_row.right - s(5.0), mid + bh);
     let audio_button = rect(
         cl,
         s(AUDIO_BUTTON_TOP),
@@ -304,14 +330,26 @@ fn layout(width: f32, height: f32, dpi: f32) -> Layout {
         let left = cl + i as f32 * (bw + s(BTN_GAP));
         rect(left, s(BTN_TOP), left + bw, s(BTN_TOP) + s(BTN_H))
     });
+    let awake_button = rect(
+        cl,
+        s(AWAKE_BUTTON_TOP),
+        cr,
+        s(AWAKE_BUTTON_TOP) + s(AWAKE_BUTTON_H),
+    );
     let stop = height - s(PAD) - s(STATUS_H);
     let status = rect(cl, stop, cr, stop + s(STATUS_H));
-    let clock_w = s(128.0).min(status.right - status.left);
+    let clock_w = s(112.0).min(status.right - status.left);
     let clock_status = rect(
         status.right - clock_w,
         status.top,
         status.right,
         status.bottom,
+    );
+    let clock_text = rect(
+        clock_status.left + s(CLOCK_TEXT_INSET),
+        clock_status.top,
+        clock_status.right - s(CLOCK_TEXT_INSET),
+        clock_status.bottom,
     );
     let battery_status = rect(
         status.left,
@@ -320,18 +358,23 @@ fn layout(width: f32, height: f32, dpi: f32) -> Layout {
         status.bottom,
     );
     let back = rect(cl, s(HEADER_TOP), cl + s(34.0), s(HEADER_TOP) + s(HEADER_H));
-    let battery_saver = rect(cl, s(86.0), cr, s(86.0) + s(ROW_H));
-    let power_settings = rect(cl, s(132.0), cr, s(132.0) + s(ROW_H));
+    let battery_summary = rect(cl, s(CONTENT_TOP), cr, s(CONTENT_TOP + ROW_H));
+    let battery_saver = rect(cl, s(100.0), cr, s(100.0 + ROW_H));
+    let power_settings = rect(cl, s(144.0), cr, s(144.0 + ROW_H));
     Layout {
         vol_glyph,
         vol_row,
         vol_bar,
+        vol_value,
         audio_button,
         buttons,
+        awake_button,
         status,
         battery_status,
         clock_status,
+        clock_text,
         back,
+        battery_summary,
         battery_saver,
         power_settings,
     }
@@ -412,7 +455,7 @@ fn audio_row_rect(top: f32, width: f32, dpi: f32) -> D2D_RECT_F {
     rect(PAD * dpi, top, width - PAD * dpi, top + ROW_H * dpi)
 }
 
-fn audio_rows(start_top: f32, count: usize, width: f32, dpi: f32) -> Vec<D2D_RECT_F> {
+fn list_rows(start_top: f32, count: usize, width: f32, dpi: f32) -> Vec<D2D_RECT_F> {
     (0..count)
         .map(|index| {
             audio_row_rect(
@@ -429,7 +472,7 @@ fn rows_bottom(rows: &[D2D_RECT_F]) -> f32 {
 }
 
 fn audio_panel_layout(devices: &sysctl::AudioDevices, width: f32, dpi: f32) -> AudioPanelLayout {
-    let content_top = AUDIO_CONTENT_TOP * dpi;
+    let content_top = CONTENT_TOP * dpi;
     let section_h = SECTION_H * dpi;
     let section_gap = AUDIO_SECTION_GAP * dpi;
     let settings_gap = AUDIO_SETTINGS_GAP * dpi;
@@ -440,7 +483,7 @@ fn audio_panel_layout(devices: &sysctl::AudioDevices, width: f32, dpi: f32) -> A
         width - PAD * dpi,
         content_top + section_h,
     );
-    let output_rows = audio_rows(
+    let output_rows = list_rows(
         output_title.bottom,
         visible_audio_row_count(devices.outputs.len()),
         width,
@@ -453,7 +496,7 @@ fn audio_panel_layout(devices: &sysctl::AudioDevices, width: f32, dpi: f32) -> A
         width - PAD * dpi,
         input_title_top + section_h,
     );
-    let input_rows = audio_rows(
+    let input_rows = list_rows(
         input_title.bottom,
         visible_audio_row_count(devices.inputs.len()),
         width,
@@ -473,7 +516,7 @@ fn audio_panel_layout(devices: &sysctl::AudioDevices, width: f32, dpi: f32) -> A
 
 fn audio_panel_height(devices: &sysctl::AudioDevices) -> f32 {
     let layout = audio_panel_layout(devices, PANEL_W, 1.0);
-    (layout.sound_settings.bottom + PAD).max(PANEL_H)
+    layout.sound_settings.bottom + PAD
 }
 
 fn visible_network_row_count(networks: &sysctl::WifiNetworks) -> usize {
@@ -482,18 +525,6 @@ fn visible_network_row_count(networks: &sysctl::WifiNetworks) -> usize {
     } else {
         networks.networks.len().min(NETWORK_MAX_ROWS)
     }
-}
-
-fn network_rows(start_top: f32, count: usize, width: f32, dpi: f32) -> Vec<D2D_RECT_F> {
-    (0..count)
-        .map(|index| {
-            audio_row_rect(
-                start_top + index as f32 * (ROW_H + ROW_GAP) * dpi,
-                width,
-                dpi,
-            )
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -511,32 +542,36 @@ fn network_panel_layout_for_selection(
     width: f32,
     dpi: f32,
 ) -> NetworkPanelLayout {
-    let content_top = NETWORK_CONTENT_TOP * dpi;
-    let rows = network_rows(content_top, visible_network_row_count(networks), width, dpi);
-    let mut top = rows_bottom(&rows) + NETWORK_SETTINGS_GAP * dpi;
-    let mut password = rect(0.0, 0.0, 0.0, 0.0);
-    let mut connect = rect(0.0, 0.0, 0.0, 0.0);
+    let s = |v: f32| v * dpi;
+    let rows = list_rows(
+        s(CONTENT_TOP + SECTION_H),
+        visible_network_row_count(networks),
+        width,
+        dpi,
+    );
+    let mut top = rows_bottom(&rows) + s(LIST_GAP);
+    let mut password = D2D_RECT_F::default();
+    let mut password_label = D2D_RECT_F::default();
+    let mut connect = D2D_RECT_F::default();
 
     if selected.is_some() {
-        password = audio_row_rect(top, width, dpi);
-        top = password.bottom + ROW_GAP * dpi;
-        connect = audio_row_rect(top, width, dpi);
-        top = connect.bottom + NETWORK_SETTINGS_GAP * dpi;
+        let right = width - s(PAD);
+        password_label = rect(s(PAD + 2.0), top, right, top + s(19.0));
+        let entry_top = password_label.bottom + s(2.0);
+        connect = rect(right - s(60.0), entry_top, right, entry_top + s(32.0));
+        password = rect(s(PAD), entry_top, connect.left - s(6.0), connect.bottom);
+        top = connect.bottom + s(5.0);
     }
 
     let status = rect(PAD * dpi, top, width - PAD * dpi, top + STATUS_H * dpi);
     top = status.bottom + ROW_GAP * dpi;
     let network_settings = audio_row_rect(top, width, dpi);
-    let refresh = rect(
-        width - (PAD + 68.0) * dpi,
-        HEADER_TOP * dpi,
-        width - PAD * dpi,
-        (HEADER_TOP + HEADER_H) * dpi,
-    );
+    let refresh = header_refresh_rect(width, dpi);
 
     NetworkPanelLayout {
         rows,
         password,
+        password_label,
         connect,
         refresh,
         status,
@@ -553,7 +588,7 @@ fn network_panel_height_for_selection(
     selected: Option<usize>,
 ) -> f32 {
     let layout = network_panel_layout_for_selection(networks, selected, PANEL_W, 1.0);
-    (layout.network_settings.bottom + PAD).max(PANEL_H)
+    layout.network_settings.bottom + PAD
 }
 
 fn masked_password(password: &str) -> String {
@@ -566,18 +601,6 @@ fn simple_visible_row_count(count: usize, max_rows: usize) -> usize {
     } else {
         count.min(max_rows)
     }
-}
-
-fn simple_rows(start_top: f32, count: usize, width: f32, dpi: f32) -> Vec<D2D_RECT_F> {
-    (0..count)
-        .map(|index| {
-            audio_row_rect(
-                start_top + index as f32 * (ROW_H + ROW_GAP) * dpi,
-                width,
-                dpi,
-            )
-        })
-        .collect()
 }
 
 fn header_refresh_rect(width: f32, dpi: f32) -> D2D_RECT_F {
@@ -594,13 +617,13 @@ fn bluetooth_panel_layout(
     width: f32,
     dpi: f32,
 ) -> BluetoothPanelLayout {
-    let rows = simple_rows(
-        BLUETOOTH_CONTENT_TOP * dpi,
+    let rows = list_rows(
+        (CONTENT_TOP + SECTION_H) * dpi,
         simple_visible_row_count(devices.devices.len(), BLUETOOTH_MAX_ROWS),
         width,
         dpi,
     );
-    let mut top = rows_bottom(&rows) + SIMPLE_PANEL_SETTINGS_GAP * dpi;
+    let mut top = rows_bottom(&rows) + LIST_GAP * dpi;
     let status = rect(PAD * dpi, top, width - PAD * dpi, top + STATUS_H * dpi);
     top = status.bottom + ROW_GAP * dpi;
     let bluetooth_settings = audio_row_rect(top, width, dpi);
@@ -615,17 +638,17 @@ fn bluetooth_panel_layout(
 
 fn bluetooth_panel_height(devices: &sysctl::BluetoothDevices) -> f32 {
     let layout = bluetooth_panel_layout(devices, PANEL_W, 1.0);
-    (layout.bluetooth_settings.bottom + PAD).max(PANEL_BLUETOOTH_H)
+    layout.bluetooth_settings.bottom + PAD
 }
 
 fn input_panel_layout(methods: &sysctl::InputMethods, width: f32, dpi: f32) -> InputPanelLayout {
-    let rows = simple_rows(
-        INPUT_CONTENT_TOP * dpi,
+    let rows = list_rows(
+        (CONTENT_TOP + SECTION_H) * dpi,
         simple_visible_row_count(methods.methods.len(), INPUT_MAX_ROWS),
         width,
         dpi,
     );
-    let mut top = rows_bottom(&rows) + SIMPLE_PANEL_SETTINGS_GAP * dpi;
+    let mut top = rows_bottom(&rows) + LIST_GAP * dpi;
     let status = rect(PAD * dpi, top, width - PAD * dpi, top + STATUS_H * dpi);
     top = status.bottom + ROW_GAP * dpi;
     let system_switch = audio_row_rect(top, width, dpi);
@@ -642,7 +665,7 @@ fn input_panel_layout(methods: &sysctl::InputMethods, width: f32, dpi: f32) -> I
 
 fn input_panel_height(methods: &sysctl::InputMethods) -> f32 {
     let layout = input_panel_layout(methods, PANEL_W, 1.0);
-    (layout.input_settings.bottom + PAD).max(PANEL_INPUT_H)
+    layout.input_settings.bottom + PAD
 }
 
 fn main_action_at(lay: &Layout, x: f32, y: f32) -> PanelAction {
@@ -663,6 +686,9 @@ fn main_action_at(lay: &Layout, x: f32, y: f32) -> PanelAction {
                 _ => PanelAction::ShowInputPanel,
             };
         }
+    }
+    if in_rect(&lay.awake_button, x, y) {
+        return PanelAction::CycleKeepAwake;
     }
     if in_rect(&lay.battery_status, x, y) {
         return PanelAction::ShowBatteryPanel;
@@ -752,13 +778,7 @@ fn network_action_at_for_selection(
     }
     for (index, network) in networks.networks.iter().take(NETWORK_MAX_ROWS).enumerate() {
         if in_rect(&network_lay.rows[index], x, y) {
-            if !network.connectable {
-                return PanelAction::OpenNetworkSettings;
-            }
-            if network.secure && !network.has_profile {
-                return PanelAction::SelectWifiForPassword { index };
-            }
-            return PanelAction::ConnectWifi { index };
+            return wifi_row_action(network, index);
         }
     }
     if selected.is_some() && in_rect(&network_lay.password, x, y) {
@@ -771,6 +791,16 @@ fn network_action_at_for_selection(
         return PanelAction::OpenNetworkSettings;
     }
     PanelAction::None
+}
+
+fn wifi_row_action(network: &sysctl::WifiNetworkInfo, index: usize) -> PanelAction {
+    if !network.connectable {
+        PanelAction::OpenNetworkSettings
+    } else if network.secure && !network.has_profile {
+        PanelAction::SelectWifiForPassword { index }
+    } else {
+        PanelAction::ConnectWifi { index }
+    }
 }
 
 fn bluetooth_action_at(
@@ -870,41 +900,104 @@ unsafe fn stroke_round(
     );
 }
 
-unsafe fn draw_text(
-    dc: &ID2D1DeviceContext,
-    brush: &ID2D1SolidColorBrush,
-    text: &str,
-    format: &IDWriteTextFormat,
-    rc: D2D_RECT_F,
-    color: D2D1_COLOR_F,
-    emoji: bool,
-) {
-    brush.SetColor(&color);
-    let chars = wide(text);
-    let options = if emoji {
-        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
-    } else {
-        D2D1_DRAW_TEXT_OPTIONS_NONE
-    };
-    dc.DrawText(
-        &chars,
-        format,
-        &rc,
-        brush,
-        options,
-        DWRITE_MEASURING_MODE_NATURAL,
-    );
+const WIFI_ICON: &str = "\u{E701}";
+const BLUETOOTH_ICON: &str = "\u{E702}";
+const KEYBOARD_ICON: &str = "\u{E765}";
+const SPEAKER_ICON: &str = "\u{E767}";
+const BATTERY_ICON: &str = "\u{E850}";
+const SETTINGS_ICON: &str = "\u{E713}";
+
+#[derive(Clone, Copy)]
+enum RowEnd<'a> {
+    Plain,
+    Next,
+    External,
+    Choice(bool),
+    Label(&'a str),
 }
 
-fn default_output_name(panel: &Panel) -> String {
+struct Row<'a> {
+    icon: &'a str,
+    title: &'a str,
+    detail: Option<&'a str>,
+    end: RowEnd<'a>,
+}
+
+impl Panel {
+    unsafe fn text(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        rc: D2D_RECT_F,
+        color: D2D1_COLOR_F,
+    ) {
+        if rc.right <= rc.left || rc.bottom <= rc.top {
+            return;
+        }
+        self.brush.SetColor(&color);
+        self.glass.dc().DrawText(
+            &wide(text),
+            format,
+            &rc,
+            &self.brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+
+    unsafe fn icon(&self, icon: &str, rc: D2D_RECT_F, color: D2D1_COLOR_F) {
+        self.text(icon, &self.icons, rc, color);
+    }
+
+    unsafe fn field(&self, rc: D2D_RECT_F, a: f32) {
+        let dc = self.glass.dc();
+        let radius = 11.0 * self.dpi;
+        fill_round(
+            dc,
+            &self.brush,
+            rc,
+            radius,
+            material_color(self.material.muted_rgb, 0.075 * a),
+        );
+        stroke_round(
+            dc,
+            &self.brush,
+            rc,
+            radius,
+            self.dpi,
+            material_color(self.material.muted_rgb, 0.12 * a),
+        );
+    }
+
+    unsafe fn highlight(&self, rc: D2D_RECT_F, a: f32) {
+        fill_round(
+            self.glass.dc(),
+            &self.brush,
+            rc,
+            8.0 * self.dpi,
+            material_color(self.material.accent_rgb, self.material.selected_alpha * a),
+        );
+    }
+
+    unsafe fn divider(&self, left: f32, right: f32, y: f32, a: f32) {
+        self.brush.SetColor(&material_color(
+            self.material.muted_rgb,
+            self.material.divider_alpha * a,
+        ));
+        self.glass
+            .dc()
+            .FillRectangle(&rect(left, y, right, y + self.dpi), &self.brush);
+    }
+}
+
+fn default_output_name(panel: &Panel) -> &str {
     panel
         .audio_devices
         .outputs
         .iter()
         .find(|device| device.is_default)
         .or_else(|| panel.audio_devices.outputs.first())
-        .map(|device| device.name.clone())
-        .unwrap_or_else(|| "打开声音设置".to_string())
+        .map_or("打开声音设置", |device| device.name.as_str())
 }
 
 fn battery_text(battery: sysctl::Battery) -> String {
@@ -926,451 +1019,466 @@ unsafe fn draw_panel_background(panel: &Panel, a: f32) {
         panel.width - 0.5 * dpi,
         panel.height - 0.5 * dpi,
     );
-    let panel_ty = (1.0 - a) * 8.0 * dpi;
-    let _ = panel.glass.update_backdrop(
-        (bg.left, bg.top + panel_ty, bg.right, bg.bottom + panel_ty),
-        panel.material.radius * dpi,
-        if panel.material.backdrop { a } else { 0.0 },
-    );
-    let background_alpha = if panel.material.backdrop && !panel.glass.has_backdrop() {
-        0.98
-    } else {
-        panel.material.alpha
-    };
+    let radius = panel.material.radius * dpi;
     fill_round(
         dc,
         &panel.brush,
         bg,
-        panel.material.radius * dpi,
-        material_color(panel.material.rgb, background_alpha * a),
+        radius,
+        material_color(panel.material.rgb, panel.material.alpha * a),
     );
     stroke_round(
         dc,
         &panel.brush,
         bg,
-        panel.material.radius * dpi,
-        1.0 * dpi,
+        radius,
+        dpi,
         material_color(panel.material.border_rgb, panel.material.border_alpha * a),
     );
 }
 
-unsafe fn draw_main(panel: &Panel, lay: &Layout, a: f32) {
+unsafe fn draw_header(panel: &Panel, lay: &Layout, title: &str, a: f32) {
+    let s = |v: f32| v * panel.dpi;
+    let left = if panel.view == PanelView::Main {
+        s(PAD + 1.0)
+    } else {
+        if panel.hovered == PanelAction::BackToMain {
+            panel.highlight(lay.back, a);
+        }
+        panel.icon(
+            "\u{E76B}",
+            lay.back,
+            material_color(panel.material.accent_rgb, a),
+        );
+        lay.back.right + s(4.0)
+    };
+    let right = if matches!(panel.view, PanelView::Network | PanelView::Bluetooth) {
+        header_refresh_rect(panel.width, panel.dpi).left - s(4.0)
+    } else {
+        panel.width - s(PAD)
+    };
+    panel.text(
+        title,
+        &panel.title,
+        rect(left, lay.back.top, right, lay.back.bottom),
+        material_color(panel.material.text_rgb, a),
+    );
+}
+
+unsafe fn draw_refresh(panel: &Panel, rc: D2D_RECT_F, action: PanelAction, a: f32) {
+    if panel.hovered == action {
+        panel.highlight(rc, a);
+    }
+    let ink = material_color(panel.material.muted_rgb, a);
+    let icon = rect(
+        rc.left + 9.0 * panel.dpi,
+        rc.top,
+        rc.left + 32.0 * panel.dpi,
+        rc.bottom,
+    );
+    panel.icon("\u{E72C}", icon, ink);
+    panel.text(
+        "刷新",
+        &panel.small,
+        rect(icon.right, rc.top, rc.right, rc.bottom),
+        ink,
+    );
+}
+
+unsafe fn draw_row(panel: &Panel, rc: D2D_RECT_F, row: Row<'_>, hot: bool, a: f32) {
+    let s = |v: f32| v * panel.dpi;
+    let selected = matches!(row.end, RowEnd::Choice(true));
+    let accent = material_color(panel.material.accent_rgb, a);
+    let muted = material_color(panel.material.muted_rgb, a);
+    let ink = material_color(panel.material.text_rgb, a);
+    let inner = rect(
+        rc.left + s(2.0),
+        rc.top + s(2.0),
+        rc.right - s(2.0),
+        rc.bottom - s(2.0),
+    );
+    if hot || selected {
+        panel.highlight(inner, a);
+    }
+    let icon_box = rect(rc.left + s(7.0), rc.top, rc.left + s(33.0), rc.bottom);
+    panel.icon(row.icon, icon_box, if selected { accent } else { muted });
+
+    let right = rc.right
+        - s(match row.end {
+            RowEnd::Label(_) => 106.0,
+            RowEnd::Plain => 10.0,
+            _ => 34.0,
+        });
+    let left = rc.left + s(38.0);
+    if let Some(detail) = row.detail {
+        let mid = (rc.top + rc.bottom) * 0.5;
+        panel.text(
+            row.title,
+            &panel.label,
+            rect(left, rc.top + s(3.0), right, mid + s(1.0)),
+            ink,
+        );
+        panel.text(
+            detail,
+            &panel.small,
+            rect(left, mid, right, rc.bottom - s(3.0)),
+            muted,
+        );
+    } else {
+        panel.text(
+            row.title,
+            &panel.label,
+            rect(left, rc.top, right, rc.bottom),
+            ink,
+        );
+    }
+
+    let trailing = rect(rc.right - s(31.0), rc.top, rc.right - s(7.0), rc.bottom);
+    match row.end {
+        RowEnd::Plain | RowEnd::Choice(false) => {}
+        RowEnd::Next => panel.icon("\u{E76C}", trailing, muted),
+        RowEnd::External => panel.icon("\u{E8A7}", trailing, muted),
+        RowEnd::Choice(true) => panel.icon("\u{E73E}", trailing, accent),
+        RowEnd::Label(label) => {
+            let mid = (rc.top + rc.bottom) * 0.5;
+            let width = if label.is_ascii() { 80.0 } else { 88.0 };
+            let pill = rect(
+                rc.right - s(width + 9.0),
+                mid - s(10.0),
+                rc.right - s(9.0),
+                mid + s(10.0),
+            );
+            panel.highlight(pill, a * 0.8);
+            panel.text(label, &panel.centered, pill, accent);
+        }
+    }
+}
+
+unsafe fn draw_setting(
+    panel: &Panel,
+    rc: D2D_RECT_F,
+    title: &str,
+    icon: &str,
+    action: PanelAction,
+    a: f32,
+) {
+    draw_row(
+        panel,
+        rc,
+        Row {
+            icon,
+            title,
+            detail: None,
+            end: RowEnd::External,
+        },
+        panel.hovered == action,
+        a,
+    );
+}
+
+unsafe fn draw_section_title_rect(panel: &Panel, text: &str, mut rc: D2D_RECT_F, a: f32) {
+    rc.left += panel.dpi * 3.0;
+    panel.text(
+        text,
+        &panel.small,
+        rc,
+        material_color(panel.material.muted_rgb, a),
+    );
+}
+
+unsafe fn draw_list(panel: &Panel, rows: &[D2D_RECT_F], a: f32) {
+    if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
+        panel.field(rect(first.left, first.top, first.right, last.bottom), a);
+    }
+}
+
+unsafe fn draw_empty_row(panel: &Panel, mut rc: D2D_RECT_F, text: &str, a: f32) {
+    rc.left += 10.0 * panel.dpi;
+    rc.right -= 10.0 * panel.dpi;
+    panel.text(
+        text,
+        &panel.small,
+        rc,
+        material_color(panel.material.muted_rgb, a),
+    );
+}
+
+fn keep_awake_copy(status: KeepAwakeStatus) -> (&'static str, String) {
+    match status.mode {
+        sysctl::KeepAwakeMode::FollowAgent => (
+            "跟随 Agent",
+            if status.active {
+                format!("{} 个任务运行中", status.running_agents.max(1))
+            } else {
+                "当前空闲".to_string()
+            },
+        ),
+        sysctl::KeepAwakeMode::Manual => ("手动保持唤醒", "已阻止系统睡眠".to_string()),
+        sysctl::KeepAwakeMode::Off => ("已关闭", "跟随系统电源设置".to_string()),
+    }
+}
+
+unsafe fn draw_volume(panel: &Panel, lay: &Layout, a: f32) {
     let dpi = panel.dpi;
     let dc = panel.glass.dc();
-
-    let (level, muted) = (panel.vol_level, panel.vol_muted);
-    let speaker = if muted || level <= 0.0001 {
-        "\u{1F507}"
+    let shown = if panel.vol_muted {
+        0.0
     } else {
-        "\u{1F50A}"
+        panel.vol_level.clamp(0.0, 1.0)
     };
-    draw_text(
-        dc,
-        &panel.brush,
-        speaker,
-        &panel.emoji,
+    let accent = material_color(panel.material.accent_rgb, a);
+    let muted = material_color(panel.material.muted_rgb, a);
+    if panel.hovered == PanelAction::ToggleMute {
+        panel.highlight(lay.vol_glyph, a);
+    }
+    panel.icon(
+        if panel.vol_muted || shown == 0.0 {
+            "\u{E74F}"
+        } else {
+            SPEAKER_ICON
+        },
         lay.vol_glyph,
-        material_color(panel.material.text_rgb, a),
-        true,
+        accent,
     );
     let bar = lay.vol_bar;
-    let bar_radius = (bar.bottom - bar.top) / 2.0;
+    let radius = (bar.bottom - bar.top) / 2.0;
+    let x = bar.left + shown * (bar.right - bar.left);
     fill_round(
         dc,
         &panel.brush,
         bar,
-        bar_radius,
-        material_color(panel.material.muted_rgb, 0.16 * a),
+        radius,
+        material_color(panel.material.muted_rgb, 0.21 * a),
     );
-    let shown = if muted { 0.0 } else { level };
-    let fill_right = bar.left + shown * (bar.right - bar.left);
-    if fill_right > bar.left + bar_radius {
+    if x > bar.left + radius {
         fill_round(
             dc,
             &panel.brush,
-            rect(bar.left, bar.top, fill_right, bar.bottom),
-            bar_radius,
-            material_color(panel.material.accent_rgb, 0.95 * a),
+            rect(bar.left, bar.top, x, bar.bottom),
+            radius,
+            accent,
         );
     }
-    let mid = (bar.top + bar.bottom) / 2.0;
-    let knob = 7.0 * dpi;
-    panel
-        .brush
-        .SetColor(&material_color(panel.material.accent_rgb, 0.98 * a));
-    dc.FillEllipse(
-        &D2D1_ELLIPSE {
-            point: D2D_POINT_2F {
-                x: fill_right.clamp(bar.left, bar.right),
-                y: mid,
-            },
-            radiusX: knob,
-            radiusY: knob,
+    let knob = D2D1_ELLIPSE {
+        point: D2D_POINT_2F {
+            x,
+            y: (bar.top + bar.bottom) * 0.5,
         },
-        &panel.brush,
+        radiusX: 5.5 * dpi,
+        radiusY: 5.5 * dpi,
+    };
+    panel.brush.SetColor(&accent);
+    dc.FillEllipse(&knob, &panel.brush);
+    panel.brush.SetColor(&material_color(panel.material.rgb, a));
+    dc.DrawEllipse(&knob, &panel.brush, dpi, None);
+    panel.text(
+        &format!("{}%", (shown * 100.0).round() as u8),
+        &panel.status_right,
+        lay.vol_value,
+        muted,
     );
+}
 
+unsafe fn draw_main(panel: &Panel, lay: &Layout, a: f32) {
+    let s = |v: f32| v * panel.dpi;
+    let muted = material_color(panel.material.muted_rgb, a);
+    let accent = material_color(panel.material.accent_rgb, a);
+    let ink = material_color(panel.material.text_rgb, a);
+    draw_header(panel, lay, "控制中心", a);
+    draw_volume(panel, lay, a);
+
+    panel.field(lay.audio_button, a);
     draw_row(
         panel,
         lay.audio_button,
-        "声音设备",
-        Some(default_output_name(panel).as_str()),
-        false,
+        Row {
+            icon: SPEAKER_ICON,
+            title: "声音设备",
+            detail: Some(default_output_name(panel)),
+            end: RowEnd::Next,
+        },
         panel.hovered == PanelAction::ShowAudioPanel,
         a,
     );
 
-    for (i, &rc) in lay.buttons.iter().enumerate() {
-        let action = match i {
-            0 => PanelAction::ShowNetworkPanel,
-            1 => PanelAction::ShowBluetoothPanel,
-            _ => PanelAction::ShowInputPanel,
-        };
-        let hot = panel.hovered == action;
-        let fill = panel.material.hover_alpha * if hot { 1.0 } else { 0.4 };
-        fill_round(
-            dc,
-            &panel.brush,
-            rc,
-            12.0 * dpi,
-            material_color(panel.material.hover_rgb, fill * a),
-        );
-        stroke_round(
-            dc,
-            &panel.brush,
-            rc,
-            12.0 * dpi,
-            1.0 * dpi,
-            material_color(
-                panel.material.border_rgb,
-                panel.material.border_alpha * 0.35 * a,
+    let network = match panel.wifi_connected {
+        Some(true) => "Wi-Fi 已连接",
+        Some(false) => "Wi-Fi 未连接",
+        None => "Wi-Fi",
+    };
+    let bluetooth = panel
+        .bluetooth_devices
+        .devices
+        .iter()
+        .filter(|device| device.connected)
+        .count();
+    let bluetooth = if bluetooth > 0 {
+        format!("{bluetooth} 台已连接")
+    } else if panel.bluetooth_devices.available {
+        "未连接设备".to_string()
+    } else {
+        "无蓝牙适配器".to_string()
+    };
+    let input = panel
+        .input_methods
+        .methods
+        .iter()
+        .find(|method| method.active)
+        .map_or("切换输入法", |method| method.label.as_str());
+    let cards = [
+        (WIFI_ICON, network, PanelAction::ShowNetworkPanel),
+        (
+            BLUETOOTH_ICON,
+            bluetooth.as_str(),
+            PanelAction::ShowBluetoothPanel,
+        ),
+        (KEYBOARD_ICON, input, PanelAction::ShowInputPanel),
+    ];
+    for (i, (&rc, (icon, status, action))) in lay.buttons.iter().zip(cards).enumerate() {
+        panel.field(rc, a);
+        if panel.hovered == action {
+            panel.highlight(rc, a);
+        }
+        let left = rc.left + s(10.0);
+        let right = rc.right - s(7.0);
+        panel.icon(
+            icon,
+            rect(
+                left - s(2.0),
+                rc.top + s(6.0),
+                left + s(17.0),
+                rc.top + s(27.0),
             ),
+            accent,
         );
-        draw_text(
-            dc,
-            &panel.brush,
+        panel.text(
             BUTTON_LABELS[i],
             &panel.label,
-            rc,
-            material_color(panel.material.text_rgb, a),
-            false,
+            rect(left, rc.top + s(25.0), right, rc.top + s(46.0)),
+            ink,
+        );
+        panel.text(
+            status,
+            &panel.small,
+            rect(left, rc.top + s(45.0), right, rc.bottom - s(4.0)),
+            muted,
         );
     }
 
+    let (mode, detail) = keep_awake_copy(panel.keep_awake);
+    panel.field(lay.awake_button, a);
+    draw_row(
+        panel,
+        lay.awake_button,
+        Row {
+            icon: "\u{E708}",
+            title: "防休眠",
+            detail: Some(&detail),
+            end: RowEnd::Label(mode),
+        },
+        panel.hovered == PanelAction::CycleKeepAwake,
+        a,
+    );
+
+    panel.divider(
+        lay.status.left,
+        lay.status.right,
+        lay.status.top - s(5.0),
+        a,
+    );
     if panel.hovered == PanelAction::ShowBatteryPanel {
-        fill_round(
-            dc,
-            &panel.brush,
-            lay.battery_status,
-            8.0 * dpi,
-            material_color(panel.material.hover_rgb, panel.material.hover_alpha * a),
-        );
+        panel.highlight(lay.battery_status, a);
     }
     if panel.hovered == PanelAction::OpenDateTimeSettings {
-        fill_round(
-            dc,
-            &panel.brush,
-            lay.clock_status,
-            8.0 * dpi,
-            material_color(panel.material.hover_rgb, panel.material.hover_alpha * a),
-        );
+        panel.highlight(lay.clock_status, a);
     }
-    draw_text(
-        dc,
-        &panel.brush,
+    let battery = lay.battery_status;
+    panel.icon(
+        BATTERY_ICON,
+        rect(
+            battery.left,
+            battery.top,
+            battery.left + s(21.0),
+            battery.bottom,
+        ),
+        muted,
+    );
+    panel.text(
         &battery_text(panel.battery),
-        &panel.status_left,
-        lay.status,
-        material_color(panel.material.muted_rgb, a),
-        false,
+        &panel.small,
+        rect(
+            battery.left + s(25.0),
+            battery.top,
+            battery.right,
+            battery.bottom,
+        ),
+        muted,
     );
     let (hm, md) = &panel.clock;
-    draw_text(
-        dc,
-        &panel.brush,
-        &format!("{}   {}", hm, md),
+    panel.text(
+        &format!("{md}  {hm}"),
         &panel.status_right,
-        lay.status,
-        material_color(panel.material.muted_rgb, a),
-        false,
-    );
-}
-
-unsafe fn draw_header(panel: &Panel, lay: &Layout, title: &str, a: f32) {
-    let dpi = panel.dpi;
-    let dc = panel.glass.dc();
-    let hot = panel.hovered == PanelAction::BackToMain;
-    fill_round(
-        dc,
-        &panel.brush,
-        lay.back,
-        9.0 * dpi,
-        material_color(
-            panel.material.hover_rgb,
-            panel.material.hover_alpha * if hot { 1.0 } else { 0.5 } * a,
-        ),
-    );
-    draw_text(
-        dc,
-        &panel.brush,
-        "<",
-        &panel.label,
-        lay.back,
-        material_color(panel.material.text_rgb, a),
-        false,
-    );
-    draw_text(
-        dc,
-        &panel.brush,
-        title,
-        &panel.title,
-        rect(
-            lay.back.right + 8.0 * dpi,
-            lay.back.top,
-            panel.width - PAD * dpi,
-            lay.back.bottom,
-        ),
-        material_color(panel.material.text_rgb, a),
-        false,
-    );
-}
-
-unsafe fn draw_section_title_rect(panel: &Panel, text: &str, rc: D2D_RECT_F, a: f32) {
-    draw_text(
-        panel.glass.dc(),
-        &panel.brush,
-        text,
-        &panel.small,
-        rc,
-        material_color(panel.material.muted_rgb, a),
-        false,
-    );
-}
-
-unsafe fn draw_row(
-    panel: &Panel,
-    rc: D2D_RECT_F,
-    title: &str,
-    subtitle: Option<&str>,
-    checked: bool,
-    hot: bool,
-    a: f32,
-) {
-    let dpi = panel.dpi;
-    let dc = panel.glass.dc();
-    let fill_color = if checked {
-        material_color(
-            panel.material.accent_rgb,
-            (panel.material.selected_alpha + if hot { 0.07 } else { 0.0 }) * a,
-        )
-    } else {
-        material_color(
-            panel.material.hover_rgb,
-            panel.material.hover_alpha * if hot { 1.0 } else { 0.4 } * a,
-        )
-    };
-    let stroke_color = if checked {
-        material_color(panel.material.accent_rgb, 0.32 * a)
-    } else {
-        material_color(
-            panel.material.border_rgb,
-            panel.material.border_alpha * 0.3 * a,
-        )
-    };
-    fill_round(dc, &panel.brush, rc, 10.0 * dpi, fill_color);
-    stroke_round(dc, &panel.brush, rc, 10.0 * dpi, 1.0 * dpi, stroke_color);
-
-    let text_right = rc.right - 28.0 * dpi;
-    let left = rc.left + 12.0 * dpi;
-    if let Some(subtitle) = subtitle {
-        draw_text(
-            dc,
-            &panel.brush,
-            title,
-            &panel.small,
-            rect(left, rc.top + 3.0 * dpi, text_right, rc.top + 19.0 * dpi),
-            material_color(panel.material.text_rgb, a),
-            false,
-        );
-        draw_text(
-            dc,
-            &panel.brush,
-            subtitle,
-            &panel.small,
-            rect(left, rc.top + 18.0 * dpi, text_right, rc.bottom - 2.0 * dpi),
-            material_color(panel.material.muted_rgb, a),
-            false,
-        );
-    } else {
-        draw_text(
-            dc,
-            &panel.brush,
-            title,
-            &panel.small,
-            rect(left, rc.top, text_right, rc.bottom),
-            material_color(panel.material.text_rgb, a),
-            false,
-        );
-    }
-
-    draw_text(
-        dc,
-        &panel.brush,
-        if checked { "✓" } else { ">" },
-        &panel.label,
-        rect(
-            rc.right - 28.0 * dpi,
-            rc.top,
-            rc.right - 8.0 * dpi,
-            rc.bottom,
-        ),
-        material_color(
-            if checked {
-                panel.material.accent_rgb
-            } else {
-                panel.material.muted_rgb
-            },
-            a,
-        ),
-        false,
-    );
-}
-
-unsafe fn draw_empty_row(panel: &Panel, rc: D2D_RECT_F, text: &str, a: f32) {
-    draw_text(
-        panel.glass.dc(),
-        &panel.brush,
-        text,
-        &panel.small,
-        rc,
-        material_color(panel.material.muted_rgb, a),
-        false,
-    );
-}
-
-unsafe fn draw_password_field(panel: &Panel, rc: D2D_RECT_F, active: bool, a: f32) {
-    let dpi = panel.dpi;
-    let dc = panel.glass.dc();
-    fill_round(
-        dc,
-        &panel.brush,
-        rc,
-        10.0 * dpi,
-        material_color(
-            panel.material.hover_rgb,
-            panel.material.hover_alpha * if active { 0.65 } else { 0.35 } * a,
-        ),
-    );
-    stroke_round(
-        dc,
-        &panel.brush,
-        rc,
-        10.0 * dpi,
-        1.0 * dpi,
-        material_color(
-            panel.material.accent_rgb,
-            if active { 0.56 } else { 0.10 } * a,
-        ),
-    );
-    let left = rc.left + 12.0 * dpi;
-    let mid = rc.left + 70.0 * dpi;
-    draw_text(
-        dc,
-        &panel.brush,
-        "密码",
-        &panel.small,
-        rect(left, rc.top, mid, rc.bottom),
-        material_color(panel.material.muted_rgb, a),
-        false,
-    );
-    let shown = if panel.wifi_password.is_empty() {
-        "输入网络密码".to_string()
-    } else {
-        masked_password(&panel.wifi_password)
-    };
-    draw_text(
-        dc,
-        &panel.brush,
-        &shown,
-        &panel.small,
-        rect(mid, rc.top, rc.right - 12.0 * dpi, rc.bottom),
-        material_color(panel.material.text_rgb, a),
-        false,
+        lay.clock_text,
+        muted,
     );
 }
 
 unsafe fn draw_audio(panel: &Panel, lay: &Layout, a: f32) {
-    let audio_lay = audio_panel_layout(&panel.audio_devices, panel.width, panel.dpi);
+    let page = audio_panel_layout(&panel.audio_devices, panel.width, panel.dpi);
     draw_header(panel, lay, "声音", a);
-    draw_section_title_rect(panel, "输出设备", audio_lay.output_title, a);
-    if panel.audio_devices.outputs.is_empty() {
-        draw_empty_row(panel, audio_lay.output_rows[0], "没有可用输出设备", a);
-    } else {
-        for (index, device) in panel
-            .audio_devices
-            .outputs
-            .iter()
-            .take(AUDIO_MAX_ROWS)
-            .enumerate()
-        {
-            let action = PanelAction::SelectAudioDevice {
-                flow: sysctl::AudioFlow::Output,
-                index,
-            };
+    for (title, label, rows, devices, flow, icon) in [
+        (
+            "输出设备",
+            page.output_title,
+            &page.output_rows,
+            &panel.audio_devices.outputs,
+            sysctl::AudioFlow::Output,
+            SPEAKER_ICON,
+        ),
+        (
+            "输入设备",
+            page.input_title,
+            &page.input_rows,
+            &panel.audio_devices.inputs,
+            sysctl::AudioFlow::Input,
+            "\u{E720}",
+        ),
+    ] {
+        draw_section_title_rect(panel, title, label, a);
+        draw_list(panel, rows, a);
+        if devices.is_empty() {
+            draw_empty_row(
+                panel,
+                rows[0],
+                if flow == sysctl::AudioFlow::Output {
+                    "没有可用输出设备"
+                } else {
+                    "没有可用输入设备"
+                },
+                a,
+            );
+        }
+        for (index, (device, &rc)) in devices.iter().zip(rows).enumerate() {
             draw_row(
                 panel,
-                audio_lay.output_rows[index],
-                &device.name,
-                if device.is_default {
-                    Some("当前输出")
-                } else {
-                    None
+                rc,
+                Row {
+                    icon,
+                    title: &device.name,
+                    detail: None,
+                    end: RowEnd::Choice(device.is_default),
                 },
-                device.is_default,
-                panel.hovered == action,
+                panel.hovered == (PanelAction::SelectAudioDevice { flow, index }),
                 a,
             );
         }
     }
-
-    draw_section_title_rect(panel, "输入设备", audio_lay.input_title, a);
-    if panel.audio_devices.inputs.is_empty() {
-        draw_empty_row(panel, audio_lay.input_rows[0], "没有可用输入设备", a);
-    } else {
-        for (index, device) in panel
-            .audio_devices
-            .inputs
-            .iter()
-            .take(AUDIO_MAX_ROWS)
-            .enumerate()
-        {
-            let action = PanelAction::SelectAudioDevice {
-                flow: sysctl::AudioFlow::Input,
-                index,
-            };
-            draw_row(
-                panel,
-                audio_lay.input_rows[index],
-                &device.name,
-                if device.is_default {
-                    Some("当前输入")
-                } else {
-                    None
-                },
-                device.is_default,
-                panel.hovered == action,
-                a,
-            );
-        }
-    }
-
-    draw_row(
+    draw_setting(
         panel,
-        audio_lay.sound_settings,
+        page.sound_settings,
         "更多声音设置",
-        Some("应用音量、空间音效和高级设备"),
-        false,
-        panel.hovered == PanelAction::OpenSoundSettings,
+        SETTINGS_ICON,
+        PanelAction::OpenSoundSettings,
         a,
     );
 }
@@ -1391,329 +1499,319 @@ fn wifi_subtitle(network: &sysctl::WifiNetworkInfo) -> String {
 }
 
 unsafe fn draw_network(panel: &Panel, lay: &Layout, a: f32) {
-    let network_lay = network_panel_layout_for_selection(
+    let page = network_panel_layout_for_selection(
         &panel.wifi_networks,
         panel.selected_wifi,
         panel.width,
         panel.dpi,
     );
+    let s = |v: f32| v * panel.dpi;
     draw_header(panel, lay, "网络", a);
-
-    fill_round(
-        panel.glass.dc(),
-        &panel.brush,
-        network_lay.refresh,
-        9.0 * panel.dpi,
-        material_color(
-            panel.material.hover_rgb,
-            panel.material.hover_alpha
-                * if panel.hovered == PanelAction::RefreshWifi {
-                    1.0
-                } else {
-                    0.5
-                }
-                * a,
+    draw_refresh(panel, page.refresh, PanelAction::RefreshWifi, a);
+    draw_section_title_rect(
+        panel,
+        "可用 Wi-Fi",
+        rect(
+            s(PAD),
+            s(CONTENT_TOP),
+            panel.width - s(PAD),
+            page.rows[0].top,
         ),
+        a,
     );
-    draw_text(
-        panel.glass.dc(),
-        &panel.brush,
-        "刷新",
-        &panel.small,
-        network_lay.refresh,
-        material_color(panel.material.text_rgb, a),
-        false,
-    );
-
+    draw_list(panel, &page.rows, a);
     if !panel.wifi_networks.available {
-        draw_empty_row(panel, network_lay.rows[0], "未检测到 Wi-Fi 适配器", a);
+        draw_empty_row(panel, page.rows[0], "未检测到 Wi-Fi 适配器", a);
     } else if panel.wifi_networks.networks.is_empty() {
-        draw_empty_row(panel, network_lay.rows[0], "未找到可用网络", a);
-    } else {
-        for (index, network) in panel
-            .wifi_networks
-            .networks
-            .iter()
-            .take(NETWORK_MAX_ROWS)
-            .enumerate()
-        {
-            let action = if !network.connectable {
-                PanelAction::OpenNetworkSettings
-            } else if network.secure && !network.has_profile {
-                PanelAction::SelectWifiForPassword { index }
-            } else {
-                PanelAction::ConnectWifi { index }
-            };
-            let subtitle = wifi_subtitle(network);
-            draw_row(
-                panel,
-                network_lay.rows[index],
-                &network.ssid,
-                Some(&subtitle),
-                network.connected,
-                panel.hovered == action || panel.selected_wifi == Some(index),
-                a,
-            );
-        }
+        draw_empty_row(panel, page.rows[0], "未找到可用网络", a);
+    }
+    for (index, (network, &rc)) in panel
+        .wifi_networks
+        .networks
+        .iter()
+        .zip(&page.rows)
+        .enumerate()
+    {
+        let action = wifi_row_action(network, index);
+        let detail = wifi_subtitle(network);
+        draw_row(
+            panel,
+            rc,
+            Row {
+                icon: if network.secure && !network.connected && !network.has_profile {
+                    "\u{E72E}"
+                } else {
+                    WIFI_ICON
+                },
+                title: &network.ssid,
+                detail: Some(&detail),
+                end: RowEnd::Choice(network.connected),
+            },
+            panel.hovered == action || panel.selected_wifi == Some(index),
+            a,
+        );
     }
 
-    if let Some(index) = panel.selected_wifi {
-        if let Some(network) = panel.wifi_networks.networks.get(index) {
-            draw_password_field(
-                panel,
-                network_lay.password,
-                panel.wifi_password_active || panel.hovered == PanelAction::FocusWifiPassword,
-                a,
-            );
-            draw_row(
-                panel,
-                network_lay.connect,
-                "连接",
-                Some(&network.ssid),
-                false,
-                panel.hovered == PanelAction::ConnectSelectedWifi,
-                a,
+    if let Some(network) = panel
+        .selected_wifi
+        .and_then(|index| panel.wifi_networks.networks.get(index))
+    {
+        let muted = material_color(panel.material.muted_rgb, a);
+        let active = panel.wifi_password_active || panel.hovered == PanelAction::FocusWifiPassword;
+        panel.text(
+            &format!("{} 的密码", network.ssid),
+            &panel.small,
+            page.password_label,
+            muted,
+        );
+        panel.field(page.password, a);
+        if active {
+            stroke_round(
+                panel.glass.dc(),
+                &panel.brush,
+                page.password,
+                s(8.0),
+                s(1.0),
+                material_color(panel.material.accent_rgb, a),
             );
         }
-    }
+        let shown = if panel.wifi_password.is_empty() {
+            "输入网络密码".to_string()
+        } else {
+            masked_password(&panel.wifi_password)
+        };
+        panel.text(
+            &shown,
+            &panel.small,
+            rect(
+                page.password.left + s(8.0),
+                page.password.top,
+                page.password.right - s(8.0),
+                page.password.bottom,
+            ),
+            material_color(
+                if panel.wifi_password.is_empty() {
+                    panel.material.muted_rgb
+                } else {
+                    panel.material.text_rgb
+                },
+                a,
+            ),
+        );
 
+        // Use the surface ink here so the action retains contrast in dark and high-contrast themes.
+        let hot = panel.hovered == PanelAction::ConnectSelectedWifi;
+        let background = material_color(panel.material.accent_rgb, if hot { 0.85 * a } else { a });
+        fill_round(
+            panel.glass.dc(),
+            &panel.brush,
+            page.connect,
+            s(8.0),
+            background,
+        );
+        panel.text(
+            "连接",
+            &panel.centered,
+            page.connect,
+            material_color(panel.material.rgb, a),
+        );
+    }
     let status = panel
         .wifi_message
         .as_deref()
         .or(panel.wifi_networks.status.as_deref())
         .or_else(|| {
             (panel.wifi_networks.networks.len() > NETWORK_MAX_ROWS)
-                .then_some("还有更多网络，打开设置查看更多")
+                .then_some("打开设置查看更多网络")
         });
     if let Some(status) = status {
-        draw_text(
-            panel.glass.dc(),
-            &panel.brush,
-            status,
-            &panel.small,
-            network_lay.status,
-            material_color(panel.material.muted_rgb, a),
-            false,
-        );
+        draw_section_title_rect(panel, status, page.status, a);
     }
-
-    draw_row(
+    draw_setting(
         panel,
-        network_lay.network_settings,
+        page.network_settings,
         "更多网络设置",
-        Some("飞行模式、代理和高级网络选项"),
-        false,
-        panel.hovered == PanelAction::OpenNetworkSettings,
+        SETTINGS_ICON,
+        PanelAction::OpenNetworkSettings,
         a,
     );
 }
 
 fn bluetooth_subtitle(device: &sysctl::BluetoothDeviceInfo) -> &'static str {
     if device.connected {
-        "Connected"
+        "已连接"
     } else if device.authenticated {
-        "Paired"
+        "已配对"
     } else if device.remembered {
-        "Saved"
+        "已保存"
     } else {
-        "Discovered"
+        "已发现"
     }
 }
 
 unsafe fn draw_bluetooth(panel: &Panel, lay: &Layout, a: f32) {
-    let bluetooth_lay = bluetooth_panel_layout(&panel.bluetooth_devices, panel.width, panel.dpi);
-    draw_header(panel, lay, "Bluetooth", a);
-    fill_round(
-        panel.glass.dc(),
-        &panel.brush,
-        bluetooth_lay.refresh,
-        9.0 * panel.dpi,
-        material_color(
-            panel.material.hover_rgb,
-            panel.material.hover_alpha
-                * if panel.hovered == PanelAction::RefreshBluetooth {
-                    1.0
-                } else {
-                    0.5
-                }
-                * a,
+    let page = bluetooth_panel_layout(&panel.bluetooth_devices, panel.width, panel.dpi);
+    let s = |v: f32| v * panel.dpi;
+    draw_header(panel, lay, "蓝牙", a);
+    draw_refresh(panel, page.refresh, PanelAction::RefreshBluetooth, a);
+    draw_section_title_rect(
+        panel,
+        "设备",
+        rect(
+            s(PAD),
+            s(CONTENT_TOP),
+            panel.width - s(PAD),
+            page.rows[0].top,
         ),
+        a,
     );
-    draw_text(
-        panel.glass.dc(),
-        &panel.brush,
-        "Refresh",
-        &panel.small,
-        bluetooth_lay.refresh,
-        material_color(panel.material.text_rgb, a),
-        false,
-    );
-
+    draw_list(panel, &page.rows, a);
     if !panel.bluetooth_devices.available {
-        draw_empty_row(
-            panel,
-            bluetooth_lay.rows[0],
-            "No Bluetooth adapter detected",
-            a,
-        );
+        draw_empty_row(panel, page.rows[0], "未检测到蓝牙适配器", a);
     } else if panel.bluetooth_devices.devices.is_empty() {
-        draw_empty_row(
+        draw_empty_row(panel, page.rows[0], "暂无已配对设备", a);
+    }
+    for (index, (device, &rc)) in panel
+        .bluetooth_devices
+        .devices
+        .iter()
+        .zip(&page.rows)
+        .enumerate()
+    {
+        draw_row(
             panel,
-            bluetooth_lay.rows[0],
-            "No paired Bluetooth devices",
+            rc,
+            Row {
+                icon: BLUETOOTH_ICON,
+                title: &device.name,
+                detail: Some(bluetooth_subtitle(device)),
+                end: RowEnd::External,
+            },
+            panel.hovered == (PanelAction::OpenBluetoothDevice { index }),
             a,
         );
-    } else {
-        for (index, device) in panel
-            .bluetooth_devices
-            .devices
-            .iter()
-            .take(BLUETOOTH_MAX_ROWS)
-            .enumerate()
-        {
-            draw_row(
-                panel,
-                bluetooth_lay.rows[index],
-                &device.name,
-                Some(bluetooth_subtitle(device)),
-                device.connected,
-                panel.hovered == (PanelAction::OpenBluetoothDevice { index }),
-                a,
-            );
-        }
     }
-
     let status = panel
         .bluetooth_message
         .as_deref()
-        .or(panel.bluetooth_devices.status.as_deref())
         .or(panel.bluetooth_devices.radio_name.as_deref())
         .or_else(|| {
             (panel.bluetooth_devices.devices.len() > BLUETOOTH_MAX_ROWS)
-                .then_some("More devices are available in Settings")
+                .then_some("打开设置查看更多设备")
         });
     if let Some(status) = status {
-        draw_text(
-            panel.glass.dc(),
-            &panel.brush,
-            status,
-            &panel.small,
-            bluetooth_lay.status,
-            material_color(panel.material.muted_rgb, a),
-            false,
-        );
+        draw_section_title_rect(panel, status, page.status, a);
     }
-
-    draw_row(
+    draw_setting(
         panel,
-        bluetooth_lay.bluetooth_settings,
-        "More Bluetooth settings",
-        Some("Add devices and manage advanced options"),
-        false,
-        panel.hovered == PanelAction::OpenBluetoothSettings,
+        page.bluetooth_settings,
+        "更多蓝牙设置",
+        SETTINGS_ICON,
+        PanelAction::OpenBluetoothSettings,
         a,
     );
 }
 
 unsafe fn draw_input(panel: &Panel, lay: &Layout, a: f32) {
-    let input_lay = input_panel_layout(&panel.input_methods, panel.width, panel.dpi);
-    draw_header(panel, lay, "Input", a);
-
+    let page = input_panel_layout(&panel.input_methods, panel.width, panel.dpi);
+    let s = |v: f32| v * panel.dpi;
+    draw_header(panel, lay, "输入法", a);
+    draw_section_title_rect(
+        panel,
+        "已安装的输入法",
+        rect(
+            s(PAD),
+            s(CONTENT_TOP),
+            panel.width - s(PAD),
+            page.rows[0].top,
+        ),
+        a,
+    );
+    draw_list(panel, &page.rows, a);
     if panel.input_methods.methods.is_empty() {
-        draw_empty_row(
+        draw_empty_row(panel, page.rows[0], "未检测到可切换的输入法", a);
+    }
+    for (index, (method, &rc)) in panel
+        .input_methods
+        .methods
+        .iter()
+        .zip(&page.rows)
+        .enumerate()
+    {
+        draw_row(
             panel,
-            input_lay.rows[0],
-            "No switchable input methods detected",
+            rc,
+            Row {
+                icon: KEYBOARD_ICON,
+                title: &method.label,
+                detail: None,
+                end: RowEnd::Choice(method.active),
+            },
+            panel.hovered == (PanelAction::SelectInputMethod { index }),
             a,
         );
-    } else {
-        for (index, method) in panel
-            .input_methods
-            .methods
-            .iter()
-            .take(INPUT_MAX_ROWS)
-            .enumerate()
-        {
-            draw_row(
-                panel,
-                input_lay.rows[index],
-                &method.label,
-                Some(&method.id),
-                method.active,
-                panel.hovered == (PanelAction::SelectInputMethod { index }),
-                a,
-            );
-        }
     }
-
     let status = panel
         .input_message
         .as_deref()
         .or(panel.input_methods.status.as_deref())
         .or_else(|| {
-            (panel.input_methods.methods.len() > INPUT_MAX_ROWS)
-                .then_some("More input methods are available in Settings")
+            (panel.input_methods.methods.len() > INPUT_MAX_ROWS).then_some("打开设置查看更多输入法")
         });
     if let Some(status) = status {
-        draw_text(
-            panel.glass.dc(),
-            &panel.brush,
-            status,
-            &panel.small,
-            input_lay.status,
-            material_color(panel.material.muted_rgb, a),
-            false,
-        );
+        draw_section_title_rect(panel, status, page.status, a);
     }
-
     draw_row(
         panel,
-        input_lay.system_switch,
-        "System input switch",
-        Some("Use Win + Space"),
-        false,
+        page.system_switch,
+        Row {
+            icon: "\u{E8AB}",
+            title: "系统输入法切换",
+            detail: None,
+            end: RowEnd::Label("Win + Space"),
+        },
         panel.hovered == PanelAction::CycleInputMethod,
         a,
     );
-    draw_row(
+    draw_setting(
         panel,
-        input_lay.input_settings,
-        "More input settings",
-        Some("Language, keyboard and typing options"),
-        false,
-        panel.hovered == PanelAction::OpenInputSettings,
+        page.input_settings,
+        "更多输入法设置",
+        SETTINGS_ICON,
+        PanelAction::OpenInputSettings,
         a,
     );
 }
 
 unsafe fn draw_battery(panel: &Panel, lay: &Layout, a: f32) {
-    draw_header(panel, lay, "电池", a);
-    let dpi = panel.dpi;
-    draw_text(
-        panel.glass.dc(),
-        &panel.brush,
-        &battery_text(panel.battery),
-        &panel.title,
-        rect(PAD * dpi, 54.0 * dpi, panel.width - PAD * dpi, 78.0 * dpi),
-        material_color(panel.material.text_rgb, a),
-        false,
-    );
+    draw_header(panel, lay, "电池与电源", a);
+    panel.field(lay.battery_summary, a);
     draw_row(
         panel,
-        lay.battery_saver,
-        "低电量模式",
-        Some("打开 Windows 节电设置"),
+        lay.battery_summary,
+        Row {
+            icon: BATTERY_ICON,
+            title: &battery_text(panel.battery),
+            detail: None,
+            end: RowEnd::Plain,
+        },
         false,
-        panel.hovered == PanelAction::OpenBatterySaverSettings,
         a,
     );
-    draw_row(
+    draw_setting(
+        panel,
+        lay.battery_saver,
+        "节电设置",
+        "\u{E8BE}",
+        PanelAction::OpenBatterySaverSettings,
+        a,
+    );
+    draw_setting(
         panel,
         lay.power_settings,
         "电源设置",
-        Some("睡眠、屏幕和电源模式"),
-        false,
-        panel.hovered == PanelAction::OpenPowerSettings,
+        SETTINGS_ICON,
+        PanelAction::OpenPowerSettings,
         a,
     );
 }
@@ -1919,6 +2017,7 @@ unsafe fn handle_wifi_status_refresh(hwnd: HWND, panel: &mut Panel) {
         return;
     }
     panel.wifi_pending_refreshes -= 1;
+    let old_rows = visible_network_row_count(&panel.wifi_networks);
     panel.wifi_networks = sysctl::wifi_networks();
     if panel
         .wifi_networks
@@ -1933,7 +2032,11 @@ unsafe fn handle_wifi_status_refresh(hwnd: HWND, panel: &mut Panel) {
         panel.wifi_message = Some("连接状态仍在更新，稍后可刷新确认".to_string());
         let _ = KillTimer(hwnd, WIFI_REFRESH_TIMER);
     }
-    render(panel);
+    if visible_network_row_count(&panel.wifi_networks) != old_rows {
+        set_panel_view(hwnd, panel, PanelView::Network);
+    } else {
+        render(panel);
+    }
 }
 
 unsafe fn run_action(hwnd: HWND, panel: &mut Panel, action: PanelAction) {
@@ -1960,6 +2063,10 @@ unsafe fn run_action(hwnd: HWND, panel: &mut Panel, action: PanelAction) {
             panel.input_methods = sysctl::input_methods();
             panel.input_message = panel.input_methods.status.clone();
             set_panel_view(hwnd, panel, PanelView::Input);
+        }
+        PanelAction::CycleKeepAwake => {
+            panel.keep_awake = crate::cycle_keep_awake(panel.owner);
+            render(panel);
         }
         PanelAction::ShowBatteryPanel => {
             panel.battery = sysctl::battery();
@@ -2001,6 +2108,9 @@ unsafe fn run_action(hwnd: HWND, panel: &mut Panel, action: PanelAction) {
                 return;
             };
             let ssid = network.ssid.clone();
+            // Keep the selected row bound to the same scan snapshot while typing.
+            panel.wifi_pending_refreshes = 0;
+            let _ = KillTimer(hwnd, WIFI_REFRESH_TIMER);
             panel.selected_wifi = Some(index);
             panel.wifi_password.clear();
             panel.wifi_password_active = true;
@@ -2048,7 +2158,7 @@ unsafe fn run_action(hwnd: HWND, panel: &mut Panel, action: PanelAction) {
                 .get(index)
                 .map(|device| device.name.clone());
             if let Some(name) = name {
-                panel.bluetooth_message = Some(format!("Opening Bluetooth settings for {}", name));
+                panel.bluetooth_message = Some(format!("正在打开 {} 的蓝牙设置", name));
             }
             sysctl::open_bluetooth_settings();
             let _ = DestroyWindow(hwnd);
@@ -2059,18 +2169,17 @@ unsafe fn run_action(hwnd: HWND, panel: &mut Panel, action: PanelAction) {
             };
             if sysctl::select_input_method(&method) {
                 panel.input_methods = sysctl::input_methods();
-                panel.input_message = Some(format!("Switched to {}", method.label));
+                panel.input_message = Some(format!("已切换到 {}", method.label));
                 set_panel_view(hwnd, panel, PanelView::Input);
             } else {
-                panel.input_message =
-                    Some("Input method switch failed; use the system switch".to_string());
+                panel.input_message = Some("切换失败，请使用 Win + Space".to_string());
                 render(panel);
             }
         }
         PanelAction::CycleInputMethod => {
             sysctl::switch_input_method();
             panel.input_methods = sysctl::input_methods();
-            panel.input_message = Some("Triggered system input switch".to_string());
+            panel.input_message = Some("已请求切换输入法".to_string());
             set_panel_view(hwnd, panel, PanelView::Input);
         }
         PanelAction::OpenDateTimeSettings => {
@@ -2092,6 +2201,11 @@ unsafe fn run_action(hwnd: HWND, panel: &mut Panel, action: PanelAction) {
             let _ = DestroyWindow(hwnd);
         }
         PanelAction::BackToMain => {
+            if panel.view == PanelView::Network {
+                panel.wifi_connected = sysctl::wifi_connected();
+                panel.wifi_pending_refreshes = 0;
+                let _ = KillTimer(hwnd, WIFI_REFRESH_TIMER);
+            }
             panel.wifi_password.clear();
             panel.wifi_password_active = false;
             panel.selected_wifi = None;
@@ -2129,7 +2243,7 @@ unsafe fn run_action(hwnd: HWND, panel: &mut Panel, action: PanelAction) {
                     panel.vol_level = vol_level;
                     panel.vol_muted = vol_muted;
                 }
-                render(panel);
+                set_panel_view(hwnd, panel, PanelView::Audio);
             } else {
                 sysctl::open_sound_settings();
                 let _ = DestroyWindow(hwnd);
@@ -2153,7 +2267,7 @@ unsafe fn set_panel_view(hwnd: HWND, panel: &mut Panel, view: PanelView) {
     let mut wr = RECT::default();
     if GetWindowRect(hwnd, &mut wr).is_ok() {
         let mut x = wr.left;
-        let mut y = wr.bottom - height_i;
+        let mut y = panel.anchor_bottom - height_i;
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -2161,12 +2275,12 @@ unsafe fn set_panel_view(hwnd: HWND, panel: &mut Panel, view: PanelView) {
         let monitor = MonitorFromPoint(
             POINT {
                 x: wr.left + (wr.right - wr.left) / 2,
-                y: wr.bottom,
+                y: panel.anchor_bottom,
             },
             MONITOR_DEFAULTTONEAREST,
         );
         if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            let margin = (8.0 * panel.dpi) as i32;
+            let margin = (WORK_MARGIN * panel.dpi) as i32;
             x = crate::geometry::fit_axis(x, width_i, info.rcWork.left, info.rcWork.right, margin);
             y = crate::geometry::fit_axis(y, height_i, info.rcWork.top, info.rcWork.bottom, margin);
         }
@@ -2182,7 +2296,19 @@ unsafe fn set_panel_view(hwnd: HWND, panel: &mut Panel, view: PanelView) {
             SWP_NOACTIVATE | SWP_NOMOVE,
         );
     }
-    let _ = panel.glass.resize(width_i as u32, height_i as u32);
+    if width_i as f32 != panel.width || height_i as f32 != panel.height {
+        if let Err(error) = panel.glass.resize(width_i as u32, height_i as u32) {
+            crate::glass::report_present_error(
+                panel.owner,
+                hwnd,
+                "控制中心 GPU 调整尺寸失败",
+                error,
+                &RENDER_ERROR_POSTED,
+            );
+            return;
+        }
+    }
+    let switching_page = panel.view != view;
     panel.view_direction = view_switch_direction(panel.view, view);
     panel.view = view;
     panel.width = width_i as f32;
@@ -2190,7 +2316,7 @@ unsafe fn set_panel_view(hwnd: HWND, panel: &mut Panel, view: PanelView) {
     panel.hovered = PanelAction::None;
     panel.dragging = false;
     panel.view_anim_start = Instant::now()
-        - Duration::from_secs_f32(if panel.reduced_motion {
+        - Duration::from_secs_f32(if panel.reduced_motion || !switching_page {
             1.0
         } else {
             view_switch_initial_animation_elapsed_secs()
@@ -2233,9 +2359,11 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
     RegisterClassExW(&wc); // ignore "already registered"
 
     let work = crate::geometry::work_area(anchor_cx, anchor_top);
-    let dpi = ((GetDpiForWindow(dock_hwnd).max(96) as f32) / 96.0)
-        .min((work.right - work.left - 24).max(1) as f32 / PANEL_W)
-        .min((work.bottom - work.top - 24).max(1) as f32 / 480.0);
+    let dpi = panel_scale(
+        GetDpiForWindow(dock_hwnd).max(96) as f32 / 96.0,
+        work.right - work.left,
+        work.bottom - work.top,
+    );
     let (logical_w, logical_h) = panel_size(PanelView::Main, dpi);
     let width = logical_w.round() as i32;
     let height = logical_h.round() as i32;
@@ -2255,7 +2383,7 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         MONITOR_DEFAULTTONEAREST,
     );
     if GetMonitorInfoW(monitor, &mut info).as_bool() {
-        let margin = (8.0 * dpi) as i32;
+        let margin = (WORK_MARGIN * dpi) as i32;
         x = crate::geometry::fit_axis(x, width, info.rcWork.left, info.rcWork.right, margin);
         y = crate::geometry::fit_axis(y, height, info.rcWork.top, info.rcWork.bottom, margin);
     }
@@ -2277,7 +2405,14 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         return;
     };
 
-    let glass = match Glass::new(hwnd, width as u32, height as u32, None) {
+    let shared = crate::dock_shared_gpu(dock_hwnd);
+    let glass = match Glass::new(
+        hwnd,
+        width as u32,
+        height as u32,
+        shared.as_ref().map(|(d3d, d2d)| (d3d, d2d)),
+        false,
+    ) {
         Ok(glass) => glass,
         Err(error) => {
             crate::error_log::write("控制中心 GPU 初始化失败", &error);
@@ -2286,7 +2421,7 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         }
     };
 
-    let (brush, emoji, title, label, small, status_left, status_right) =
+    let (brush, icons, title, label, small, status_right, centered) =
         match resources(glass.dc(), dpi) {
             Ok(resources) => resources,
             Err(error) => {
@@ -2303,21 +2438,22 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         .unwrap_or((0.0, false));
     let panel = Box::into_raw(Box::new(Panel {
         owner: dock_hwnd,
-        material: crate::dock_theme(dock_hwnd).surface(),
+        material: crate::dock_theme(dock_hwnd).panel_card(),
         glass,
         brush,
-        emoji,
+        icons,
         title,
         label,
         small,
-        status_left,
         status_right,
+        centered,
         view: PanelView::Main,
         audio,
         audio_devices: sysctl::audio_devices(),
         wifi_networks: sysctl::WifiNetworks::default(),
-        bluetooth_devices: sysctl::BluetoothDevices::default(),
-        input_methods: sysctl::InputMethods::default(),
+        wifi_connected: sysctl::wifi_connected(),
+        bluetooth_devices: sysctl::bluetooth_devices(),
+        input_methods: sysctl::input_methods(),
         selected_wifi: None,
         wifi_password: String::new(),
         wifi_password_active: false,
@@ -2327,11 +2463,13 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         input_message: None,
         vol_level,
         vol_muted,
+        keep_awake: crate::dock_keep_awake_status(dock_hwnd),
         battery: sysctl::battery(),
         clock: sysctl::clock(),
         dpi,
         width: width as f32,
         height: height as f32,
+        anchor_bottom: y + height,
         hovered: PanelAction::None,
         dragging: false,
         reduced_motion: crate::dock_layout(dock_hwnd).reduce_motion,
@@ -2372,43 +2510,35 @@ unsafe fn resources(
     let brush = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
     let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
-    let make = |family: PCWSTR, size: f32| -> Result<IDWriteTextFormat> {
-        dwrite.CreateTextFormat(
-            family,
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            size,
-            w!(""),
-        )
-    };
-
-    let emoji = make(w!("Segoe UI Emoji"), 17.0 * dpi)?;
-    emoji.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-    emoji.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-
-    let title = make(w!("Microsoft YaHei UI"), 15.5 * dpi)?;
-    title.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-    title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-
-    let label = make(w!("Microsoft YaHei UI"), 14.0 * dpi)?;
-    label.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-    label.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-
-    let small = make(w!("Microsoft YaHei UI"), 11.5 * dpi)?;
-    small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-    small.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-
-    let status_left = make(w!("Microsoft YaHei UI"), 12.5 * dpi)?;
-    status_left.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-    status_left.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-
-    let status_right = make(w!("Microsoft YaHei UI"), 12.5 * dpi)?;
-    status_right.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-    status_right.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-
-    Ok((brush, emoji, title, label, small, status_left, status_right))
+    let make =
+        |size, weight, align| crate::panel_chrome::text_format(&dwrite, size * dpi, weight, align);
+    let icons = crate::panel_chrome::icon_format(&dwrite, 14.0 * dpi)?;
+    let title = make(
+        17.0,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+    )?;
+    let label = make(
+        13.0,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+    )?;
+    let small = make(
+        11.5,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+    )?;
+    let status_right = make(
+        STATUS_VALUE_FONT_SIZE,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_TRAILING,
+    )?;
+    let centered = make(
+        11.5,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+    )?;
+    Ok((brush, icons, title, label, small, status_right, centered))
 }
 
 /// Request normal window closure without destroying state inside the caller.
@@ -2418,6 +2548,51 @@ pub unsafe fn hide() {
         let hwnd = HWND(raw as *mut c_void);
         if IsWindow(hwnd).as_bool() {
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub unsafe fn refresh_keep_awake(status: KeepAwakeStatus) {
+    let raw = PANEL_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    if !IsWindow(hwnd).as_bool() {
+        return;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Panel;
+    if ptr.is_null() {
+        return;
+    }
+    let panel = &mut *ptr;
+    if panel.keep_awake != status {
+        panel.keep_awake = status;
+        if panel.view == PanelView::Main {
+            render(panel);
+        }
+    }
+}
+
+pub unsafe fn sync_volume(level: f32, muted: bool) {
+    let raw = PANEL_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    if !IsWindow(hwnd).as_bool() {
+        return;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Panel;
+    if ptr.is_null() {
+        return;
+    }
+    let panel = &mut *ptr;
+    if (panel.vol_level - level).abs() > 1e-4 || panel.vol_muted != muted {
+        panel.vol_level = level;
+        panel.vol_muted = muted;
+        if panel.view == PanelView::Main {
+            render(panel);
         }
     }
 }
@@ -2554,7 +2729,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
             }
             WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
-                let _ = DestroyWindow(hwnd);
+                if let Some(panel) = ptr.as_mut().filter(|panel| panel.view != PanelView::Main) {
+                    if panel.view == PanelView::Network && panel.selected_wifi.is_some() {
+                        panel.selected_wifi = None;
+                        panel.wifi_password.clear();
+                        panel.wifi_password_active = false;
+                        panel.wifi_message = None;
+                        set_panel_view(hwnd, panel, PanelView::Network);
+                    } else {
+                        run_action(hwnd, panel, PanelAction::BackToMain);
+                    }
+                } else {
+                    let _ = DestroyWindow(hwnd);
+                }
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -2626,11 +2813,44 @@ mod tests {
         assert_eq!(
             main_action_at(
                 &lay,
+                lay.awake_button.left + 4.0,
+                lay.awake_button.top + 4.0
+            ),
+            PanelAction::CycleKeepAwake
+        );
+        assert_eq!(
+            main_action_at(
+                &lay,
                 lay.battery_status.left + 4.0,
                 lay.battery_status.top + 4.0
             ),
             PanelAction::ShowBatteryPanel
         );
+        let (follow_idle_title, follow_idle_sub) = keep_awake_copy(KeepAwakeStatus {
+            mode: sysctl::KeepAwakeMode::FollowAgent,
+            active: false,
+            running_agents: 0,
+        });
+        assert!(follow_idle_title.contains("跟随 Agent"));
+        assert!(follow_idle_sub.contains("空闲"));
+        let (_, follow_active_sub) = keep_awake_copy(KeepAwakeStatus {
+            mode: sysctl::KeepAwakeMode::FollowAgent,
+            active: true,
+            running_agents: 2,
+        });
+        assert!(follow_active_sub.contains("2 个任务运行中"));
+        let (manual_title, _) = keep_awake_copy(KeepAwakeStatus {
+            mode: sysctl::KeepAwakeMode::Manual,
+            active: true,
+            running_agents: 0,
+        });
+        assert!(manual_title.contains("手动保持唤醒"));
+        let (off_title, _) = keep_awake_copy(KeepAwakeStatus {
+            mode: sysctl::KeepAwakeMode::Off,
+            active: false,
+            running_agents: 0,
+        });
+        assert!(off_title.contains("已关闭"));
         assert_eq!(
             main_action_at(
                 &lay,
@@ -2642,18 +2862,118 @@ mod tests {
     }
 
     #[test]
-    fn subpanels_expand_and_return_to_compact_main_panel() {
+    fn clock_text_fits_with_padding_at_each_scale() {
+        unsafe {
+            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            for dpi in [0.75, 1.0, 1.5, 2.0, 2.5] {
+                let (width, height) = panel_size(PanelView::Main, dpi);
+                let lay = layout(width, height, dpi);
+                let padding = CLOCK_TEXT_INSET * dpi;
+                assert!((lay.clock_text.left - lay.clock_status.left - padding).abs() < 0.01);
+                assert!((lay.clock_status.right - lay.clock_text.right - padding).abs() < 0.01);
+
+                let format = crate::panel_chrome::text_format(
+                    &factory,
+                    STATUS_VALUE_FONT_SIZE * dpi,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                )
+                .unwrap();
+                let label = factory
+                    .CreateTextLayout(&wide("12月31日  23:59"), &format, width, height)
+                    .unwrap();
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                label.GetMetrics(&mut metrics).unwrap();
+                assert!(metrics.width <= lay.clock_text.right - lay.clock_text.left);
+                assert_eq!(
+                    main_action_at(
+                        &lay,
+                        lay.clock_status.right - 1.0,
+                        lay.clock_status.top + dpi
+                    ),
+                    PanelAction::OpenDateTimeSettings
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_subpages_fit_their_content_and_keep_the_same_width() {
         let (_, main_h) = panel_size(PanelView::Main, 1.0);
         let (_, audio_h) = panel_size(PanelView::Audio, 1.0);
         let (_, battery_h) = panel_size(PanelView::Battery, 1.0);
         let (_, bluetooth_h) = panel_size(PanelView::Bluetooth, 1.0);
         let (_, input_h) = panel_size(PanelView::Input, 1.0);
 
-        assert!(audio_h > main_h);
-        assert!(battery_h > main_h);
-        assert!(bluetooth_h > main_h);
-        assert!(input_h > main_h);
+        for height in [audio_h, battery_h, bluetooth_h, input_h] {
+            assert!(height < main_h);
+        }
         assert_eq!(panel_size(PanelView::Main, 1.5).0, PANEL_W * 1.5);
+    }
+
+    #[test]
+    fn maximum_pages_stay_within_scale_budget() {
+        for (width, height) in [(320, 450), (480, 720), (900, 800), (1920, 1080)] {
+            let dpi = panel_scale(2.5, width, height);
+            let margin = (WORK_MARGIN * dpi) as i32;
+            assert!((PANEL_W * dpi).round() as i32 + margin * 2 <= width);
+            assert!((MAX_PANEL_H * dpi).round() as i32 + margin * 2 <= height);
+        }
+        let audio = sysctl::AudioDevices {
+            outputs: vec![sysctl::AudioDeviceInfo::test("out", "Speakers", true); AUDIO_MAX_ROWS],
+            inputs: vec![sysctl::AudioDeviceInfo::test("in", "Microphone", true); AUDIO_MAX_ROWS],
+        };
+        let wifi = sysctl::WifiNetworks {
+            available: true,
+            networks: vec![
+                sysctl::WifiNetworkInfo::test("Network", true, false, 88, false);
+                NETWORK_MAX_ROWS
+            ],
+            status: None,
+        };
+        let bluetooth = sysctl::BluetoothDevices {
+            available: true,
+            devices: vec![
+                sysctl::BluetoothDeviceInfo::test("Keyboard", true, true);
+                BLUETOOTH_MAX_ROWS
+            ],
+            ..Default::default()
+        };
+        let input = sysctl::InputMethods {
+            methods: vec![
+                sysctl::InputMethodInfo::test("00000409", "English", true);
+                INPUT_MAX_ROWS
+            ],
+            status: None,
+        };
+        for scale in [0.75, 1.0, 1.5, 2.0] {
+            for view in [
+                PanelView::Main,
+                PanelView::Audio,
+                PanelView::Battery,
+                PanelView::Network,
+                PanelView::Bluetooth,
+                PanelView::Input,
+            ] {
+                let (width, height) =
+                    panel_size_for_view(view, scale, &audio, &wifi, Some(4), &bluetooth, &input);
+                assert_eq!(width, PANEL_W * scale);
+                assert!(
+                    height <= MAX_PANEL_H * scale,
+                    "{view:?} exceeds the panel height budget"
+                );
+            }
+            let page = network_panel_layout_for_selection(&wifi, Some(4), PANEL_W * scale, scale);
+            assert!(page.password.right < page.connect.left);
+            assert!(page.rows[4].bottom < page.password_label.top);
+            assert!(page.connect.bottom < page.network_settings.top);
+            let home = layout(PANEL_W * scale, PANEL_H * scale, scale);
+            assert!(home.vol_bar.right < home.vol_value.left);
+            assert_eq!(
+                main_action_at(&home, home.vol_value.right, home.vol_value.top + scale),
+                PanelAction::None
+            );
+        }
     }
 
     #[test]
@@ -2751,7 +3071,7 @@ mod tests {
 
         assert!(lay.input_title.top - output_bottom <= 20.0);
         assert!(lay.input_rows[0].bottom + 12.0 <= lay.sound_settings.top);
-        assert!(audio_panel_height(&devices) < PANEL_AUDIO_H);
+        assert!(audio_panel_height(&devices) < PANEL_H);
     }
 
     #[test]

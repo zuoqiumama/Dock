@@ -1,4 +1,4 @@
-//! A tiny dark text-input popup, used by the app drawer to name / rename a category.
+//! Native text-input popup for creating or renaming a drawer category.
 //!
 //! It is a standalone top-level window (NOT a child of the drawer): the drawer is a
 //! `WS_EX_NOREDIRECTIONBITMAP` + DirectComposition surface, over which a GDI child EDIT
@@ -37,8 +37,14 @@ fn effective_input_scale(dpi_scale: f32, client_width: i32, client_height: i32) 
         .max(0.0)
 }
 
-fn input_child_rects(scale: f32) -> [InputRect; 3] {
-    [(14, 14, 272, 26), (132, 54, 70, 28), (216, 54, 70, 28)].map(|(x, y, width, height)| {
+fn input_child_rects(scale: f32) -> [InputRect; 4] {
+    [
+        (14, 12, 272, 20),
+        (14, 35, 272, 29),
+        (132, 81, 70, 30),
+        (216, 81, 70, 30),
+    ]
+    .map(|(x, y, width, height)| {
         (
             (x as f32 * scale) as i32,
             (y as f32 * scale) as i32,
@@ -72,7 +78,12 @@ fn material_color(rgb: (f32, f32, f32)) -> COLORREF {
     )
 }
 
-pub unsafe fn prompt(parent: HWND, title: &str, initial: &str) -> Option<String> {
+pub unsafe fn prompt(
+    parent: HWND,
+    title: &str,
+    initial: &str,
+    material: crate::theme::SurfaceTheme,
+) -> Option<String> {
     let instance: HINSTANCE = match GetModuleHandleW(None) {
         Ok(module) => module.into(),
         Err(_) => return None,
@@ -104,8 +115,20 @@ pub unsafe fn prompt(parent: HWND, title: &str, initial: &str) -> Option<String>
     let area = crate::geometry::work_area(parent_rect.left, parent_rect.top);
     let win_w = (rc.right - rc.left).min((area.right - area.left - 16).max(1));
     let win_h = (rc.bottom - rc.top).min((area.bottom - area.top - 16).max(1));
-    let x = area.left + (area.right - area.left - win_w) / 2;
-    let y = area.top + (area.bottom - area.top - win_h) / 3;
+    let x = crate::geometry::fit_axis(
+        (parent_rect.left + parent_rect.right - win_w) / 2,
+        win_w,
+        area.left,
+        area.right,
+        8,
+    );
+    let y = crate::geometry::fit_axis(
+        (parent_rect.top + parent_rect.bottom - win_h) / 2,
+        win_h,
+        area.top,
+        area.bottom,
+        8,
+    );
 
     let Ok(hwnd) = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_TOPMOST | WS_EX_CONTROLPARENT,
@@ -132,7 +155,6 @@ pub unsafe fn prompt(parent: HWND, title: &str, initial: &str) -> Option<String>
         client_rect.bottom - client_rect.top,
     );
 
-    let material = crate::settings::load().effective_theme().surface();
     let light = material.rgb.0 > 0.5;
     let dark: i32 = i32::from(!light);
     let _ = DwmSetWindowAttribute(
@@ -198,7 +220,15 @@ pub unsafe fn prompt(parent: HWND, title: &str, initial: &str) -> Option<String>
         h
     };
 
-    let [edit_rect, ok_rect, cancel_rect] = input_child_rects(scale);
+    let [label_rect, edit_rect, cancel_rect, ok_rect] = input_child_rects(scale);
+    mk(
+        w!("STATIC"),
+        "分类名称",
+        WINDOW_EX_STYLE(0),
+        0,
+        0,
+        label_rect,
+    );
     let edit = mk(
         w!("EDIT"),
         initial,
@@ -220,19 +250,19 @@ pub unsafe fn prompt(parent: HWND, title: &str, initial: &str) -> Option<String>
     let btn = w!("BUTTON");
     mk(
         btn,
-        "确定",
-        WINDOW_EX_STYLE(0),
-        BS_DEFPUSHBUTTON as u32 | WS_TABSTOP.0,
-        IDOK,
-        ok_rect,
-    );
-    mk(
-        btn,
         "取消",
         WINDOW_EX_STYLE(0),
         BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
         IDCANCEL,
         cancel_rect,
+    );
+    mk(
+        btn,
+        "保存",
+        WINDOW_EX_STYLE(0),
+        BS_DEFPUSHBUTTON as u32 | WS_TABSTOP.0,
+        IDOK,
+        ok_rect,
     );
 
     let _ = ShowWindow(hwnd, SW_SHOW);
@@ -301,8 +331,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 match id {
                     IDOK => {
                         let text = read_edit((*ptr).edit);
-                        (*ptr).result = Some(text.trim().to_string());
-                        (*ptr).done = true;
+                        let name = text.trim();
+                        if name.is_empty() {
+                            let _ = SetFocus((*ptr).edit);
+                        } else {
+                            (*ptr).result = Some(name.to_string());
+                            (*ptr).done = true;
+                        }
                     }
                     IDCANCEL => {
                         (*ptr).result = None;

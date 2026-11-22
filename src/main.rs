@@ -34,6 +34,7 @@ mod graphics;
 mod icons;
 mod menu_style;
 mod native_tray;
+mod panel_chrome;
 mod preferences;
 mod render;
 mod search;
@@ -57,7 +58,11 @@ use windows::Win32::Graphics::Gdi::{
     HGDIOBJ, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::*;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
@@ -86,9 +91,11 @@ const TIMER_WINDOWS_MS: u32 = 180;
 const TIMER_TASKBAR_REHIDE: usize = 2;
 const TIMER_TASKBAR_REHIDE_MS: u32 = 400;
 const TIMER_AGENT_SHIMMER: usize = 3;
+const TIMER_WHEEL_AUDIO_RELEASE: usize = 4;
 const SHIMMER_REST_MS: u32 = 2400;
 const SHIMMER_TICK_MS: u32 = 33;
 const SHIMMER_SWEEP_MS: f32 = 1200.0;
+const WHEEL_AUDIO_IDLE_MS: u32 = 2_000;
 const TASKBAR_INVOCATION_GRACE: Duration = Duration::from_secs(8);
 const ANIMATION_MESSAGE_BUDGET: usize = 4;
 const QUIT_WAIT_MS: u32 = 5_000;
@@ -101,6 +108,7 @@ pub(crate) const WM_ANIMATION_WAKE: u32 = 0x8034;
 const WM_OPEN_SETTINGS: u32 = 0x8035;
 pub(crate) const WM_DOCK_ICONS_READY: u32 = 0x8036;
 pub(crate) const WM_POPUP_RENDER_FAILED: u32 = WM_APP + 0x38;
+const CF_UNICODETEXT_FORMAT: u32 = 13;
 
 fn animation_message_batch_has_capacity(dispatched: usize) -> bool {
     dispatched < ANIMATION_MESSAGE_BUDGET
@@ -126,6 +134,9 @@ const ID_WIN_PIN: usize = 2004;
 const ID_PIN_OPEN: usize = 2101;
 const ID_PIN_LOCATION: usize = 2102;
 const ID_PIN_REMOVE: usize = 2103;
+const ID_AGENT_ACTIVATE: usize = 2201;
+const ID_AGENT_ACK_ALL: usize = 2202;
+const ID_AGENT_CLEAR_DONE: usize = 2203;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct WatchdogPlan {
@@ -190,6 +201,9 @@ struct App {
     native_tray_request: Option<std::thread::JoinHandle<()>>,
     watchdog: Option<std::process::Child>, // sibling that restores system state if we crash
     watchdog_plan: Option<WatchdogPlan>,
+    manual_keep_awake: bool,
+    keep_awake_guard: sysctl::ExecutionStateGuard,
+    wheel_audio: Option<sysctl::AudioControl>,
 }
 
 struct AppGuard(*mut App);
@@ -290,6 +304,120 @@ pub(crate) unsafe fn dock_contains_cursor(hwnd: HWND) -> bool {
     }
     let mut wr = RECT::default();
     IsWindow(hwnd).as_bool() && GetWindowRect(hwnd, &mut wr).is_ok() && PtInRect(&wr, pt).as_bool()
+}
+
+fn keep_awake_mode_for_flags(manual: bool, agent_keep_awake: bool) -> sysctl::KeepAwakeMode {
+    if manual {
+        sysctl::KeepAwakeMode::Manual
+    } else if agent_keep_awake {
+        sysctl::KeepAwakeMode::FollowAgent
+    } else {
+        sysctl::KeepAwakeMode::Off
+    }
+}
+
+fn can_middle_click_launch(
+    role: dock::ItemRole,
+    kind: content::ContentKind,
+    has_path: bool,
+) -> bool {
+    matches!(role, dock::ItemRole::Pinned | dock::ItemRole::Running)
+        && should_launch_new_instance(kind, true, has_path)
+}
+
+fn effective_keep_awake_mode(app: &App) -> sysctl::KeepAwakeMode {
+    keep_awake_mode_for_flags(app.manual_keep_awake, app.settings.agent_keep_awake)
+}
+
+fn current_keep_awake_status(app: &App) -> control_center::KeepAwakeStatus {
+    let running_agents = if app.settings.agent_zone_enabled {
+        app.agent_registry.running_track_b_count()
+    } else {
+        0
+    };
+    let mode = effective_keep_awake_mode(app);
+    let active = sysctl::should_keep_awake(mode, running_agents > 0);
+    control_center::KeepAwakeStatus {
+        mode,
+        active,
+        running_agents,
+    }
+}
+
+unsafe fn sync_keep_awake(app: &mut App) {
+    let status = current_keep_awake_status(app);
+    app.keep_awake_guard.set_active(status.active);
+    control_center::refresh_keep_awake(status);
+}
+
+fn sync_edge_glow(app: &mut App) -> bool {
+    let next = dock::compute_edge_glow(
+        app.settings.agent_zone_enabled,
+        app.settings.do_not_disturb,
+        fullscreen_suppressed(app),
+        app.dock.live_agent_states(),
+    );
+    let changed = app.dock.edge_glow != next;
+    app.dock.edge_glow = next;
+    changed
+}
+
+pub(crate) unsafe fn dock_keep_awake_status(hwnd: HWND) -> control_center::KeepAwakeStatus {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const App;
+    if ptr.is_null() {
+        control_center::KeepAwakeStatus::default()
+    } else {
+        current_keep_awake_status(&*ptr)
+    }
+}
+
+pub(crate) unsafe fn cycle_keep_awake(hwnd: HWND) -> control_center::KeepAwakeStatus {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+    if ptr.is_null() {
+        return control_center::KeepAwakeStatus::default();
+    }
+    let app = &mut *ptr;
+    let prev_manual = app.manual_keep_awake;
+    let prev_saved = app.saved_settings;
+    let prev_effective = app.settings.agent_keep_awake;
+    let next_mode = effective_keep_awake_mode(app).cycle();
+    match next_mode {
+        sysctl::KeepAwakeMode::Manual => {
+            app.manual_keep_awake = true;
+        }
+        sysctl::KeepAwakeMode::Off => {
+            app.manual_keep_awake = false;
+            app.saved_settings.agent_keep_awake = false;
+            app.settings.agent_keep_awake = false;
+            if let Err(error) = settings::save(&app.saved_settings) {
+                app.manual_keep_awake = prev_manual;
+                app.saved_settings = prev_saved;
+                app.settings.agent_keep_awake = prev_effective;
+                show_error(
+                    hwnd,
+                    "保存防休眠设置失败",
+                    io_error("保存防休眠设置", error),
+                );
+            }
+        }
+        sysctl::KeepAwakeMode::FollowAgent => {
+            app.manual_keep_awake = false;
+            app.saved_settings.agent_keep_awake = true;
+            app.settings.agent_keep_awake = true;
+            if let Err(error) = settings::save(&app.saved_settings) {
+                app.manual_keep_awake = prev_manual;
+                app.saved_settings = prev_saved;
+                app.settings.agent_keep_awake = prev_effective;
+                show_error(
+                    hwnd,
+                    "保存防休眠设置失败",
+                    io_error("保存防休眠设置", error),
+                );
+            }
+        }
+    }
+    sync_keep_awake(app);
+    current_keep_awake_status(app)
 }
 
 fn io_error(context: &str, error: std::io::Error) -> Error {
@@ -465,6 +593,62 @@ fn agent_slot_info_from_summary(summary: &agent_state::AgentDockSummary) -> dock
         total_sessions: summary.total_sessions,
         waiting_sessions: summary.waiting_count,
     }
+}
+
+/// Snapshot only the currently visible, merged Track B sessions for palette
+/// presentation. Executing an entry re-resolves the live Registry target.
+fn agent_palette_sessions(app: &App) -> Vec<agent_state::AgentSession> {
+    if !app.settings.agent_zone_enabled {
+        return Vec::new();
+    }
+    let mut sessions = Vec::new();
+    let mut seen_agents: Vec<String> = Vec::new();
+    for item in app.dock.items.iter().chain(app.overflow_items.iter()) {
+        let Some(agent_id) = item.agent.as_ref().map(|agent| agent.agent_id.clone()) else {
+            continue;
+        };
+        if seen_agents.contains(&agent_id) {
+            continue;
+        }
+        seen_agents.push(agent_id.clone());
+        let summary = app
+            .agent_registry
+            .summarize_agent(&agent_id, &item.label, &item.windows);
+        sessions.extend(
+            summary
+                .sessions
+                .into_iter()
+                .filter(|session| session.source != agent_state::SessionSource::Window),
+        );
+    }
+    for agent_id in app.agent_registry.track_b_agent_ids() {
+        if seen_agents.contains(&agent_id) {
+            continue;
+        }
+        seen_agents.push(agent_id.clone());
+        let summary = app.agent_registry.summarize_agent(&agent_id, "", &[]);
+        sessions.extend(summary.sessions);
+    }
+    sessions.sort_by(agent_state::compare_attention_sessions);
+    sessions
+}
+
+unsafe fn refresh_agent_palette(app: &App) {
+    if command_palette::is_open() {
+        command_palette::update_agent_sessions(agent_palette_sessions(app));
+    }
+}
+
+fn find_agent_item<'a>(
+    items: &'a [dock::DockItem],
+    overflow: &'a [dock::DockItem],
+    agent_id: &str,
+) -> Option<&'a dock::DockItem> {
+    items.iter().chain(overflow.iter()).find(|item| {
+        item.agent
+            .as_ref()
+            .is_some_and(|agent| agent.agent_id == agent_id)
+    })
 }
 
 fn merge_duplicate_pinned_item(primary: &mut dock::DockItem, extra: dock::DockItem) {
@@ -957,7 +1141,11 @@ unsafe fn set_expanded(hwnd: HWND, app: &mut App, expand: bool) -> Result<()> {
     let (x, y, w, h) = app.full;
     let z = dock_z_insert_after(app);
     if expand {
-        SetWindowPos(hwnd, z, x, y, w, h, SWP_NOACTIVATE)
+        app.dock.collapsed_strip = false;
+        sync_edge_glow(app);
+        let _ = app.gpu.render(&app.dock);
+        SetWindowPos(hwnd, z, x, y, w, h, SWP_NOACTIVATE)?;
+        app.expanded = true;
     } else {
         SetWindowPos(
             hwnd,
@@ -967,9 +1155,12 @@ unsafe fn set_expanded(hwnd: HWND, app: &mut App, expand: bool) -> Result<()> {
             w,
             app.strip_h,
             SWP_NOACTIVATE,
-        )
-    }?;
-    app.expanded = expand;
+        )?;
+        app.expanded = false;
+        app.dock.collapsed_strip = true;
+        sync_edge_glow(app);
+        let _ = app.gpu.render(&app.dock);
+    }
     Ok(())
 }
 
@@ -1054,12 +1245,49 @@ unsafe fn reload_app(hwnd: HWND, app: &mut App) -> Result<()> {
 /// wholesale rebuild, no snap. The window is sized to the merged row at its widest
 /// (entering + exiting both counted) so nothing clips; the slack is reclaimed once
 /// the exit animations settle (`relayout_to_fit`).
+fn item_preview_key(item: &dock::DockItem) -> &str {
+    item.group_key.as_deref().unwrap_or(item.label.as_str())
+}
+
+unsafe fn should_preserve_window_preview_on_reload(hwnd: HWND) -> bool {
+    window_preview::active_key().is_some()
+        && (window_preview::contains_cursor() || dock_contains_cursor(hwnd))
+}
+
+unsafe fn sync_open_window_preview(hwnd: HWND, app: &App, preview_key: &str) {
+    let Some((index, item)) = app.dock.items.iter().enumerate().find(|(_, item)| {
+        !(app.settings.agent_zone_enabled && item.is_agent())
+            && item_preview_key(item) == preview_key
+    }) else {
+        window_preview::hide();
+        return;
+    };
+    if item.windows.is_empty() {
+        window_preview::hide();
+        return;
+    }
+    let frame = app.dock.frame();
+    let mut wr = RECT::default();
+    if let (Some(icon), Ok(())) = (
+        frame.icons.iter().find(|icon| icon.idx == index),
+        GetWindowRect(hwnd, &mut wr),
+    ) {
+        let anchor_x = wr.left + icon.cx as i32;
+        let anchor_y = wr.top + frame.pill.1 as i32;
+        if !window_preview::refresh_if_open(preview_key, &item.windows, anchor_x, anchor_y) {
+            window_preview::hide();
+        }
+    } else {
+        window_preview::hide();
+    }
+}
+
 unsafe fn reload_with(
     hwnd: HWND,
     app: &mut App,
     running: &[windows_list::RunningWindow],
 ) -> Result<()> {
-    reload_with_options(hwnd, app, running, false)
+    reload_with_options(hwnd, app, running, false, false)
 }
 
 unsafe fn reload_with_options(
@@ -1067,14 +1295,23 @@ unsafe fn reload_with_options(
     app: &mut App,
     running: &[windows_list::RunningWindow],
     preserve_agent_popup: bool,
+    preserve_window_preview: bool,
 ) -> Result<()> {
     let open_agent = if preserve_agent_popup {
-        window_preview::hide();
         agent_popup::active_agent()
     } else {
-        hide_running_preview(app);
+        agent_popup::hide();
         None
     };
+    let open_preview_key = if preserve_window_preview {
+        window_preview::active_key()
+    } else {
+        window_preview::hide();
+        None
+    };
+    if open_agent.is_none() && open_preview_key.is_none() {
+        app.preview_candidate = None;
+    }
     // The pill width is about to change as slots ease in/out — drop any pill clip so the
     // reconcile animation isn't cut off; the settle re-clips to the new pill at rest.
     set_region_full(hwnd, app, true);
@@ -1091,7 +1328,18 @@ unsafe fn reload_with_options(
     let remap = app.dock.reconcile(desired);
     let (dpi, x, y, width, height) = monitor_layout(hwnd, &app.dock.items, app.settings)?;
     let requested_geometry = (x, y, width as i32, height as i32);
-    let needs_window_layout = !app.expanded || dock_geometry_changed(app.full, requested_geometry);
+    let stay_collapsed = !app.expanded
+        && app.dock.reveal <= 0.01
+        && resting_target(app) == 0.0
+        && app.dock.cursor_x.is_none()
+        && open_agent.is_none()
+        && open_preview_key.is_none();
+    let geometry_changed = dock_geometry_changed(app.full, requested_geometry);
+    let needs_window_layout = if stay_collapsed {
+        geometry_changed
+    } else {
+        !app.expanded || geometry_changed
+    };
     app.gpu.resize(width, height)?;
     app.gpu.remap_icons(&remap, &app.dock.items);
     // Update geometry on the (preserved) dock; reveal stays put so a list change
@@ -1102,11 +1350,26 @@ unsafe fn reload_with_options(
     app.dock.reveal_target = resting_target(app);
     app.full = requested_geometry;
     app.strip_h = ((6.0 * dpi).round() as i32).max(4);
-    app.expanded = true;
+    app.dock.strip_h = app.strip_h as f32;
+    app.dock.collapsed_strip = stay_collapsed;
+    app.expanded = !stay_collapsed;
     app.pending_relayout = true;
+    sync_edge_glow(app);
     if needs_window_layout {
         let z = dock_z_insert_after(app);
-        SetWindowPos(hwnd, z, x, y, width as i32, height as i32, SWP_NOACTIVATE)?;
+        if stay_collapsed {
+            SetWindowPos(
+                hwnd,
+                z,
+                x,
+                y + height as i32 - app.strip_h,
+                width as i32,
+                app.strip_h,
+                SWP_NOACTIVATE,
+            )?;
+        } else {
+            SetWindowPos(hwnd, z, x, y, width as i32, height as i32, SWP_NOACTIVATE)?;
+        }
     }
     app.gpu.render(&app.dock)?;
     record_window_state(app, running);
@@ -1125,7 +1388,12 @@ unsafe fn reload_with_options(
             agent_popup::hide();
         }
     }
+    if let Some(preview_key) = open_preview_key.as_deref() {
+        sync_open_window_preview(hwnd, app, preview_key);
+    }
     sync_agent_shimmer_timer(hwnd, app);
+    sync_keep_awake(app);
+    refresh_agent_palette(app);
     app.animating = true;
     Ok(())
 }
@@ -1145,8 +1413,22 @@ unsafe fn relayout_to_fit(hwnd: HWND, app: &mut App) -> Result<()> {
     app.dock.win_h = height as f32;
     app.full = (x, y, width as i32, height as i32);
     app.strip_h = ((6.0 * dpi).round() as i32).max(4);
+    app.dock.strip_h = app.strip_h as f32;
+    sync_edge_glow(app);
     let z = dock_z_insert_after(app);
-    SetWindowPos(hwnd, z, x, y, width as i32, height as i32, SWP_NOACTIVATE)?;
+    if app.expanded {
+        SetWindowPos(hwnd, z, x, y, width as i32, height as i32, SWP_NOACTIVATE)?;
+    } else {
+        SetWindowPos(
+            hwnd,
+            z,
+            x,
+            y + height as i32 - app.strip_h,
+            width as i32,
+            app.strip_h,
+            SWP_NOACTIVATE,
+        )?;
+    }
     app.gpu.render(&app.dock)?;
     Ok(())
 }
@@ -1549,13 +1831,19 @@ fn run() -> Result<()> {
             native_tray_request: None,
             watchdog: None,
             watchdog_plan: None,
+            manual_keep_awake: false,
+            keep_awake_guard: sysctl::ExecutionStateGuard::default(),
+            wheel_audio: None,
         }));
         let _app_guard = AppGuard(app_ptr);
         // Ease toward the resting state: resident at the bottom by default, or
         // hidden if in auto-hide mode / a fullscreen app is already in front.
+        (*app_ptr).dock.strip_h = (*app_ptr).strip_h as f32;
         (*app_ptr).dock.reveal_target = resting_target(&*app_ptr);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
         sync_agent_shimmer_timer(hwnd, &mut *app_ptr);
+        sync_keep_awake(&mut *app_ptr);
+        sync_edge_glow(&mut *app_ptr);
         // Arm the external safety net if we modified system state: a sibling process that
         // restores it should we die abnormally (Task-Manager kill, crash, panic).
         reconcile_watchdog(&mut *app_ptr);
@@ -1712,6 +2000,8 @@ unsafe fn cleanup(app_ptr: *mut App) {
         agent_popup::shutdown();
         hide_running_preview(&mut *app_ptr);
         (*app_ptr).agent_pids.clear();
+        (*app_ptr).keep_awake_guard.set_active(false);
+        (*app_ptr).wheel_audio = None;
         (*app_ptr).shutting_down = true;
         preferences::close();
         command_palette::close();
@@ -1719,6 +2009,7 @@ unsafe fn cleanup(app_ptr: *mut App) {
         let hwnd = dock_window();
         if !hwnd.is_invalid() && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == app_ptr as isize {
             let _ = KillTimer(hwnd, TIMER_AGENT_SHIMMER);
+            let _ = KillTimer(hwnd, TIMER_WHEEL_AUDIO_RELEASE);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
         }
@@ -1800,6 +2091,33 @@ unsafe fn open_content_raw(path: &str) -> Result<()> {
     }
 }
 
+unsafe fn copy_text_to_clipboard(owner: HWND, text: &str) -> Result<()> {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let memory = GlobalAlloc(GMEM_MOVEABLE, wide.len() * std::mem::size_of::<u16>())?;
+    let destination = GlobalLock(memory);
+    if destination.is_null() {
+        let _ = GlobalFree(memory);
+        return Err(Error::new(E_FAIL, "无法分配剪贴板内存"));
+    }
+    std::ptr::copy_nonoverlapping(wide.as_ptr(), destination.cast::<u16>(), wide.len());
+    let _ = GlobalUnlock(memory);
+    if let Err(error) = OpenClipboard(owner) {
+        let _ = GlobalFree(memory);
+        return Err(error);
+    }
+    let result = (|| {
+        EmptyClipboard()?;
+        // On success the clipboard owns the HGLOBAL.
+        SetClipboardData(CF_UNICODETEXT_FORMAT, HANDLE(memory.0))?;
+        Ok(())
+    })();
+    let close_result = CloseClipboard();
+    if result.is_err() {
+        let _ = GlobalFree(memory);
+    }
+    result.and(close_result)
+}
+
 pub(crate) unsafe fn pick_content(owner: HWND, folder: bool) -> Result<Option<String>> {
     let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
     let mut options = dialog.GetOptions()?;
@@ -1857,6 +2175,220 @@ unsafe fn add_contents(hwnd: HWND, app: &mut App, paths: &[String]) -> Result<us
 unsafe fn append_item(menu: HMENU, id: usize, text: &str) {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(wide.as_ptr()));
+}
+
+unsafe fn acknowledge_agent_batch(
+    owner: HWND,
+    app: &mut App,
+    targets: Vec<agent_state::SessionCommandTarget>,
+) {
+    let current_sessions = agent_palette_sessions(app);
+    let mut changed = false;
+    for target in targets {
+        let Some(current) = current_sessions.iter().find(|session| {
+            session.agent == target.agent && session.session_id == target.session_id
+        }) else {
+            continue;
+        };
+        if !matches!(
+            current.state,
+            agent_state::AgentState::Waiting | agent_state::AgentState::Done
+        ) {
+            continue;
+        }
+        if app
+            .agent_registry
+            .session_version(&target.agent, &target.session_id)
+            .as_ref()
+            != Some(&target.version)
+        {
+            continue;
+        }
+        changed |= app
+            .agent_registry
+            .acknowledge_session(&target.agent, &target.session_id);
+    }
+    if changed {
+        refresh_agent_views(owner, app, &[], Vec::new(), None);
+    }
+}
+
+unsafe fn dismiss_done_agent_batch(
+    owner: HWND,
+    app: &mut App,
+    targets: Vec<agent_state::SessionCommandTarget>,
+) {
+    let current_sessions = agent_palette_sessions(app);
+    let mut changed = false;
+    let mut first_error = None;
+    let mut released_pids = Vec::new();
+    for target in targets {
+        let Some(current) = current_sessions.iter().find(|session| {
+            session.agent == target.agent && session.session_id == target.session_id
+        }) else {
+            continue;
+        };
+        if current.state != agent_state::AgentState::Done {
+            continue;
+        }
+        if app
+            .agent_registry
+            .session_version(&target.agent, &target.session_id)
+            .as_ref()
+            != Some(&target.version)
+        {
+            continue;
+        }
+        let Some(record) = app
+            .agent_registry
+            .dismissal_record(&target.agent, &target.session_id)
+        else {
+            continue;
+        };
+        if let Err(error) = agent_state::persist_session_dismissal(&record) {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+            continue;
+        }
+        let (item_changed, mut released) = app
+            .agent_registry
+            .dismiss_session(&target.agent, &target.session_id);
+        changed |= item_changed;
+        released_pids.append(&mut released);
+    }
+    released_pids.sort_unstable();
+    released_pids.dedup();
+    for pid in released_pids {
+        app.agent_pids.unwatch(pid);
+    }
+    if changed {
+        refresh_agent_views(owner, app, &[], Vec::new(), None);
+    }
+    if let Some(error) = first_error {
+        show_error(owner, "批量保存会话清除标记失败", error);
+    }
+}
+
+unsafe fn show_agent_menu(owner: HWND, app: &mut App, item_index: usize) {
+    let Some(item) = app.dock.items.get(item_index).cloned() else {
+        return;
+    };
+    let Some(agent) = item.agent else {
+        return;
+    };
+    let summary = app
+        .agent_registry
+        .summarize_agent(&agent.agent_id, &item.label, &item.windows);
+    let acknowledge_targets =
+        agent_state::bulk_session_targets(&summary, agent_state::BulkSessionAction::Acknowledge);
+    let done_targets =
+        agent_state::bulk_session_targets(&summary, agent_state::BulkSessionAction::DismissDone);
+    let acknowledge_count = acknowledge_targets.len();
+    let done_count = done_targets.len();
+    let windows: Vec<isize> = item.windows.iter().map(|window| window.hwnd).collect();
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    append_item(menu, ID_AGENT_ACTIVATE, "打开 / 激活 Agent");
+    if acknowledge_count > 0 {
+        append_item(
+            menu,
+            ID_AGENT_ACK_ALL,
+            &format!("全部已知（{acknowledge_count}）"),
+        );
+    }
+    if done_count > 0 {
+        append_item(
+            menu,
+            ID_AGENT_CLEAR_DONE,
+            &format!("清除已完成（{done_count}）"),
+        );
+    }
+    if !windows.is_empty() {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        if windows.len() == 1 {
+            append_item(menu, ID_WIN_MAXIMIZE, "最大化 / 还原");
+            append_item(menu, ID_WIN_MINIMIZE, "最小化");
+            append_item(menu, ID_WIN_CLOSE, "关闭窗口");
+        } else {
+            append_item(menu, ID_WIN_CLOSE, "关闭全部窗口");
+        }
+    }
+    if item.role == dock::ItemRole::Pinned && item.path.is_some() {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        append_item(menu, ID_PIN_LOCATION, "打开文件所在位置");
+        append_item(menu, ID_PIN_REMOVE, "从 Dock 移除");
+    }
+    let _ = SetForegroundWindow(owner);
+    let menu_style = menu_style::style(menu, app.dock.theme, owner);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        owner,
+        None,
+    );
+    drop(menu_style);
+    let _ = DestroyMenu(menu);
+    match cmd.0 as usize {
+        ID_AGENT_ACTIVATE => activate_popup_session(
+            owner,
+            app,
+            agent_popup::PopupActivation {
+                agent_id: agent.agent_id,
+                session_id: None,
+                hwnd: None,
+                pid: None,
+                deep_link: None,
+                launch_path: item.path.clone(),
+                intent: agent_popup::PopupIntent::ActivateAgent,
+                expected_version: None,
+            },
+        ),
+        ID_AGENT_ACK_ALL => {
+            acknowledge_agent_batch(owner, app, acknowledge_targets);
+        }
+        ID_AGENT_CLEAR_DONE => {
+            dismiss_done_agent_batch(owner, app, done_targets);
+        }
+        ID_WIN_CLOSE => windows.iter().for_each(|&w| windows_list::close_window(w)),
+        ID_WIN_MINIMIZE => {
+            if let Some(&w) = windows.first() {
+                windows_list::minimize_window(w);
+            }
+        }
+        ID_WIN_MAXIMIZE => {
+            if let Some(&w) = windows.first() {
+                windows_list::toggle_maximize(w);
+            }
+        }
+        ID_PIN_LOCATION => {
+            if let Some(path) = item.path.as_deref() {
+                reveal_in_explorer(path);
+            }
+        }
+        ID_PIN_REMOVE => {
+            if let Some(path) = item.path.as_deref() {
+                match config::remove_item(path) {
+                    Ok(true) => {
+                        if let Err(error) = reload_app(owner, app) {
+                            show_error(owner, "移除后刷新失败", error);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        show_error(owner, "从配置移除失败", io_error("移除内容失败", error));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Right-click on a running window: window actions, plus pinning it to the dock.
@@ -2192,12 +2724,21 @@ fn should_run_shimmer(app: &App) -> bool {
         && app.dock.reveal > 0.05
 }
 
+fn should_bounce_agent_for(
+    settings: &settings::Settings,
+    fullscreen_suppressed: bool,
+    window_hidden: bool,
+) -> bool {
+    settings.agent_zone_enabled
+        && settings.agent_bounce_waiting
+        && !settings.do_not_disturb
+        && !settings.layout.reduce_motion
+        && !fullscreen_suppressed
+        && !window_hidden
+}
+
 fn should_bounce_agent(app: &App) -> bool {
-    app.settings.agent_zone_enabled
-        && app.settings.agent_bounce_waiting
-        && !app.settings.layout.reduce_motion
-        && !fullscreen_suppressed(app)
-        && !app.window_hidden
+    should_bounce_agent_for(&app.settings, fullscreen_suppressed(app), app.window_hidden)
 }
 
 unsafe fn sync_agent_shimmer_timer(hwnd: HWND, app: &mut App) {
@@ -2418,7 +2959,10 @@ unsafe fn sync_agent_slots_in_place(hwnd: HWND, app: &mut App) {
         }
     }
     app.dock.sync_active_indicators();
-    app.animating = true;
+    sync_edge_glow(app);
+    if app.expanded || app.dock.reveal > 0.01 {
+        app.animating = true;
+    }
     if let Some((summary, launch_path)) = popup_refresh {
         agent_popup::refresh_if_open(hwnd, &summary, launch_path.as_deref());
     }
@@ -2432,6 +2976,9 @@ unsafe fn refresh_agent_views(
     watch_requests: Vec<agent_state::PidWatchRequest>,
     running: Option<&[windows_list::RunningWindow]>,
 ) {
+    sync_keep_awake(app);
+    let glow_changed = sync_edge_glow(app);
+    refresh_agent_palette(app);
     watch_agent_pids(hwnd, app, watch_requests);
     if fullscreen_app_present(hwnd) {
         app.pending_rebuild = true;
@@ -2446,12 +2993,15 @@ unsafe fn refresh_agent_views(
                 &owned_running
             }
         };
-        if let Err(error) = reload_with_options(hwnd, app, running_ref, true) {
+        if let Err(error) = reload_with_options(hwnd, app, running_ref, true, false) {
             show_error(hwnd, "更新 Agent 状态失败", error);
             return;
         }
     } else {
         sync_agent_slots_in_place(hwnd, app);
+        if glow_changed && !app.expanded && !app.window_hidden {
+            let _ = app.gpu.render(&app.dock);
+        }
     }
     if should_bounce_agent(app) {
         for agent_id in bounces {
@@ -2462,12 +3012,30 @@ unsafe fn refresh_agent_views(
     sync_agent_shimmer_timer(hwnd, app);
 }
 
+fn agent_intent_activates_session(intent: agent_popup::PopupIntent) -> bool {
+    matches!(
+        intent,
+        agent_popup::PopupIntent::Activate | agent_popup::PopupIntent::ActivateAgent
+    )
+}
+
+fn agent_intent_updates_read(intent: agent_popup::PopupIntent) -> bool {
+    intent == agent_popup::PopupIntent::Activate
+}
+
+fn agent_activation_should_mark_read(intent: agent_popup::PopupIntent, activated: bool) -> bool {
+    activated && agent_intent_updates_read(intent)
+}
+
 unsafe fn activate_popup_session(hwnd: HWND, app: &mut App, act: agent_popup::PopupActivation) {
-    if act.intent != agent_popup::PopupIntent::Activate {
+    // Non-activation commands always require a version. Palette activation also
+    // supplies one after re-resolving its live target; direct popup clicks may
+    // retain the original immediate activation path without a snapshot.
+    if !agent_intent_activates_session(act.intent) && act.expected_version.is_none() {
+        return;
+    }
+    if let Some(expected) = act.expected_version.as_ref() {
         let Some(session_id) = act.session_id.as_deref() else {
-            return;
-        };
-        let Some(expected) = act.expected_version.as_ref() else {
             return;
         };
         if app
@@ -2476,10 +3044,15 @@ unsafe fn activate_popup_session(hwnd: HWND, app: &mut App, act: agent_popup::Po
             .as_ref()
             != Some(expected)
         {
-            // The card referred to an older version. Do not let a delayed click
-            // acknowledge or dismiss a newer producer state with the same key.
+            // The entry referred to an older version. Do not let a delayed
+            // click acknowledge, dismiss or activate a newer producer state.
             return;
         }
+    }
+    if !agent_intent_activates_session(act.intent) {
+        let Some(session_id) = act.session_id.as_deref() else {
+            return;
+        };
         match act.intent {
             agent_popup::PopupIntent::Acknowledge => {
                 if app
@@ -2497,6 +3070,7 @@ unsafe fn activate_popup_session(hwnd: HWND, app: &mut App, act: agent_popup::Po
                     return;
                 };
                 if let Err(error) = agent_state::persist_session_dismissal(&record) {
+                    agent_popup::hide();
                     show_error(hwnd, "保存会话清除标记失败", error);
                     return;
                 }
@@ -2510,16 +3084,37 @@ unsafe fn activate_popup_session(hwnd: HWND, app: &mut App, act: agent_popup::Po
                     refresh_agent_views(hwnd, app, &[], Vec::new(), None);
                 }
             }
-            agent_popup::PopupIntent::Activate => unreachable!(),
+            agent_popup::PopupIntent::OpenCwd | agent_popup::PopupIntent::CopyCwd => {
+                let cwd = agent_palette_sessions(app)
+                    .iter()
+                    .find(|session| {
+                        session.agent == act.agent_id && session.session_id == session_id
+                    })
+                    .and_then(|session| session.cwd.clone());
+                let Some(cwd) = cwd else {
+                    return;
+                };
+                if act.intent == agent_popup::PopupIntent::CopyCwd {
+                    if let Err(error) = copy_text_to_clipboard(hwnd, &cwd) {
+                        show_error(hwnd, "复制工作目录失败", error);
+                    }
+                } else if !std::path::Path::new(&cwd).is_dir() {
+                    show_error(
+                        hwnd,
+                        "打开工作目录失败",
+                        Error::new(E_FAIL, format!("目录不存在：{cwd}")),
+                    );
+                } else if let Err(error) = open_content_raw(&cwd) {
+                    show_error(hwnd, "打开工作目录失败", error);
+                }
+            }
+            agent_popup::PopupIntent::Activate | agent_popup::PopupIntent::ActivateAgent => {
+                unreachable!()
+            }
         }
         return;
     }
 
-    let changed = if let Some(sid) = act.session_id.as_deref() {
-        app.agent_registry.mark_session_read(&act.agent_id, sid)
-    } else {
-        app.agent_registry.mark_agent_read(&act.agent_id)
-    };
     let mut activated = false;
     if let Some(link) = act
         .deep_link
@@ -2531,18 +3126,21 @@ unsafe fn activate_popup_session(hwnd: HWND, app: &mut App, act: agent_popup::Po
         }
     }
     if !activated {
+        let trusted_items: Vec<dock::DockItem> = app
+            .dock
+            .items
+            .iter()
+            .chain(app.overflow_items.iter())
+            .cloned()
+            .collect();
         if let Some(raw) = act.hwnd.filter(|&h| {
-            hwnd_is_trusted_agent(h, &act.agent_id, act.pid, None, None, &app.dock.items)
+            hwnd_is_trusted_agent(h, &act.agent_id, act.pid, None, None, &trusted_items)
         }) {
             activated = windows_list::activate_from_dock(raw);
         }
     }
     if !activated {
-        if let Some(item) = app.dock.items.iter().find(|it| {
-            it.agent
-                .as_ref()
-                .is_some_and(|a| a.agent_id == act.agent_id)
-        }) {
+        if let Some(item) = find_agent_item(&app.dock.items, &app.overflow_items, &act.agent_id) {
             if activate_item_windows(item) {
                 activated = true;
             }
@@ -2550,15 +3148,8 @@ unsafe fn activate_popup_session(hwnd: HWND, app: &mut App, act: agent_popup::Po
     }
     if !activated {
         if let Some(path) = act.launch_path.as_deref().or_else(|| {
-            app.dock
-                .items
-                .iter()
-                .find(|it| {
-                    it.agent
-                        .as_ref()
-                        .is_some_and(|a| a.agent_id == act.agent_id)
-                })
-                .and_then(|it| it.path.as_deref())
+            find_agent_item(&app.dock.items, &app.overflow_items, &act.agent_id)
+                .and_then(|item| item.path.as_deref())
         }) {
             match open_content(path) {
                 Ok(()) => activated = true,
@@ -2566,6 +3157,15 @@ unsafe fn activate_popup_session(hwnd: HWND, app: &mut App, act: agent_popup::Po
             }
         }
     }
+    let changed = if agent_activation_should_mark_read(act.intent, activated) {
+        if let Some(sid) = act.session_id.as_deref() {
+            app.agent_registry.mark_session_read(&act.agent_id, sid)
+        } else {
+            app.agent_registry.mark_agent_read(&act.agent_id)
+        }
+    } else {
+        false
+    };
     if activated {
         app.dock
             .bump_key(&dock::ItemKey::Agent(act.agent_id.clone()));
@@ -2574,6 +3174,50 @@ unsafe fn activate_popup_session(hwnd: HWND, app: &mut App, act: agent_popup::Po
     if changed {
         refresh_agent_views(hwnd, app, &[], Vec::new(), None);
     }
+}
+
+unsafe fn activate_agent_palette_request(
+    hwnd: HWND,
+    app: &mut App,
+    request: command_palette::AgentPaletteRequest,
+) {
+    let sessions = agent_palette_sessions(app);
+    let session = match &request {
+        command_palette::AgentPaletteRequest::Session {
+            agent_id,
+            session_id,
+        } => sessions
+            .iter()
+            .find(|session| &session.agent == agent_id && &session.session_id == session_id),
+        command_palette::AgentPaletteRequest::NextAttention => {
+            agent_state::next_attention_session(&sessions)
+        }
+    };
+    let Some(session) = session else {
+        return;
+    };
+    let launch_path = find_agent_item(&app.dock.items, &app.overflow_items, &session.agent)
+        .and_then(|item| item.path.clone());
+    let Some(expected_version) = app
+        .agent_registry
+        .session_version(&session.agent, &session.session_id)
+    else {
+        return;
+    };
+    activate_popup_session(
+        hwnd,
+        app,
+        agent_popup::PopupActivation {
+            agent_id: session.agent.clone(),
+            session_id: Some(session.session_id.clone()),
+            hwnd: session.hwnd,
+            pid: session.pid,
+            deep_link: session.deep_link.clone(),
+            launch_path,
+            intent: agent_popup::PopupIntent::Activate,
+            expected_version: Some(expected_version),
+        },
+    );
 }
 
 unsafe fn focus_trusted_agent_session_or_item(
@@ -2628,6 +3272,28 @@ unsafe fn execute_agent_click_for_item(
     match agent_state::select_agent_click_action(&summary) {
         agent_state::AgentClickAction::JumpSession(session_idx) => {
             if let Some(session) = summary.sessions.get(session_idx) {
+                if index.is_some()
+                    && item.windows.len() == 1
+                    && !matches!(
+                        summary.aggregate_state,
+                        agent_state::AgentState::Waiting | agent_state::AgentState::Done
+                    )
+                {
+                    let single_hwnd = HWND(item.windows[0].hwnd as *mut core::ffi::c_void);
+                    let toggle_eligible = IsIconic(single_hwnd).as_bool()
+                        || windows_list::window_is_foreground_target(
+                            single_hwnd,
+                            GetForegroundWindow(),
+                        );
+                    if toggle_eligible && windows_list::toggle_single_window(item.windows[0].hwnd) {
+                        hide_running_preview(app);
+                        if let Some(i) = index {
+                            app.dock.bump(i);
+                            app.animating = true;
+                        }
+                        return;
+                    }
+                }
                 hide_running_preview(app);
                 activate_popup_session(
                     hwnd,
@@ -2689,7 +3355,12 @@ unsafe fn execute_agent_click_for_item(
         agent_state::AgentClickAction::FocusOrLaunch => {
             let cleared = app.agent_registry.mark_agent_read(&agent_id);
             hide_running_preview(app);
-            if activate_item_windows(item) {
+            let toggled_or_focused = if index.is_some() {
+                toggle_or_activate_item_windows(item)
+            } else {
+                activate_item_windows(item)
+            };
+            if toggled_or_focused {
                 if let Some(i) = index {
                     app.dock.bump(i);
                     app.animating = true;
@@ -2792,6 +3463,20 @@ fn title_starts_with_label(title: &str, label: &str) -> bool {
             .starts_with(&format!("{} ", label.to_ascii_lowercase()))
 }
 
+unsafe fn toggle_or_activate_item_windows(item: &dock::DockItem) -> bool {
+    if item.windows.len() == 1 && windows_list::toggle_single_window(item.windows[0].hwnd) {
+        return true;
+    }
+    if item.windows.is_empty() {
+        if let Some(raw) = item.hwnd {
+            if windows_list::toggle_single_window(raw) {
+                return true;
+            }
+        }
+    }
+    activate_item_windows(item)
+}
+
 unsafe fn activate_item_windows(item: &dock::DockItem) -> bool {
     let foreground = GetForegroundWindow();
     let foreground = (!foreground.is_invalid()).then_some(foreground.0 as isize);
@@ -2838,7 +3523,7 @@ unsafe fn activate_live_pinned_window(owner: HWND, app: &mut App, index: usize) 
 
     apps::attach_running(&mut app.dock.items[index], &group);
     record_window_state(app, &running);
-    if activate_item_windows(&app.dock.items[index]) {
+    if toggle_or_activate_item_windows(&app.dock.items[index]) {
         hide_running_preview(app);
     } else {
         show_running_preview(owner, app, index);
@@ -2870,7 +3555,7 @@ unsafe fn activate_live_running_window(owner: HWND, app: &mut App, index: usize)
     app.dock.items[index] = apps::running_item(&group);
     app.dock.items[index].agent = prev_agent;
     record_window_state(app, &running);
-    if activate_item_windows(&app.dock.items[index]) {
+    if toggle_or_activate_item_windows(&app.dock.items[index]) {
         hide_running_preview(app);
     } else {
         show_running_preview(owner, app, index);
@@ -3139,6 +3824,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 app.animating = true;
                 LRESULT(0)
             }
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_LBUTTONDOWN => {
                 if !fullscreen_suppressed(app) {
                     let (x, y) = (
@@ -3388,14 +4074,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 if let Err(error) = open_content(path.as_deref().unwrap()) {
                                     show_error(hwnd, "打开新窗口失败", error);
                                 }
-                            } else if activate_item_windows(&app.dock.items[i]) {
+                            } else if toggle_or_activate_item_windows(&app.dock.items[i]) {
                                 hide_running_preview(app);
                                 app.dock.bump(i);
                                 app.animating = true;
                             } else if activate_live_running_window(hwnd, app, i) {
                             } else if let Some(raw) = item_hwnd {
                                 hide_running_preview(app);
-                                windows_list::activate_from_dock(raw);
+                                if app.dock.items[i].windows.len() <= 1 {
+                                    windows_list::toggle_single_window(raw);
+                                } else {
+                                    windows_list::activate_from_dock(raw);
+                                }
                                 app.dock.bump(i);
                                 app.animating = true;
                             } else {
@@ -3420,7 +4110,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                         Err(error) => show_error(hwnd, "打开新窗口失败", error),
                                     }
                                 }
-                            } else if activate_item_windows(&app.dock.items[i]) {
+                            } else if toggle_or_activate_item_windows(&app.dock.items[i]) {
                                 hide_running_preview(app);
                                 app.dock.bump(i);
                                 app.animating = true;
@@ -3467,10 +4157,92 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
+            WM_MBUTTONDOWN => {
+                if !fullscreen_suppressed(app) && app.expanded && app.drag.is_none() {
+                    let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                    if let Some(hit) = app.dock.hit_test(x, y) {
+                        app.dock.pressed_idx = Some(hit);
+                        app.animating = true;
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MBUTTONUP => {
+                if app.dock.pressed_idx.take().is_some() {
+                    app.animating = true;
+                }
+                if !fullscreen_suppressed(app)
+                    && app.expanded
+                    && !app.drag.as_ref().is_some_and(|d| d.active)
+                {
+                    let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                    if let Some(i) = app.dock.hit_test(x, y) {
+                        let role = app.dock.items[i].role;
+                        let kind = app.dock.items[i].kind;
+                        let path = app.dock.items[i].path.clone();
+                        if can_middle_click_launch(role, kind, path.is_some()) {
+                            hide_running_preview(app);
+                            if let Some(path) = path {
+                                match open_content(&path) {
+                                    Ok(()) => {
+                                        app.dock.bump(i);
+                                        app.animating = true;
+                                    }
+                                    Err(error) => show_error(hwnd, "打开新窗口失败", error),
+                                }
+                            }
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                if !fullscreen_suppressed(app) && app.expanded {
+                    let wheel_delta = ((wparam.0 >> 16) as u16) as i16;
+                    if wheel_delta != 0 {
+                        let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                        let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                        let mut wr = RECT::default();
+                        if GetWindowRect(hwnd, &mut wr).is_ok() {
+                            let cx = (sx - wr.left) as f32;
+                            let cy = (sy - wr.top) as f32;
+                            if app
+                                .dock
+                                .hit_test(cx, cy)
+                                .is_some_and(|i| app.dock.items[i].role == dock::ItemRole::Control)
+                            {
+                                if app.wheel_audio.is_none() {
+                                    app.wheel_audio = sysctl::AudioControl::open();
+                                }
+                                if let Some(audio) = app.wheel_audio.as_ref() {
+                                    let next =
+                                        sysctl::adjust_volume_level(audio.level(), wheel_delta);
+                                    audio.set_level(next);
+                                    control_center::sync_volume(next, audio.muted());
+                                    SetTimer(
+                                        hwnd,
+                                        TIMER_WHEEL_AUDIO_RELEASE,
+                                        WHEEL_AUDIO_IDLE_MS,
+                                        None,
+                                    );
+                                }
+                                return LRESULT(0);
+                            }
+                        }
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_RBUTTONUP => {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 if let Some(i) = app.dock.hit_test(x, y) {
+                    if app.settings.agent_zone_enabled && app.dock.items[i].is_agent() {
+                        show_agent_menu(hwnd, app, i);
+                        return LRESULT(0);
+                    }
                     let role = app.dock.items[i].role;
                     let path = app.dock.items[i].path.clone();
                     // All open windows behind this dock slot (a running app can have many).
@@ -3517,7 +4289,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 )) {
                     return LRESULT(0);
                 }
-                command_palette::toggle(hwnd);
+                command_palette::toggle(hwnd, agent_palette_sessions(app));
                 LRESULT(0)
             }
             WM_OPEN_SETTINGS => {
@@ -3617,6 +4389,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     app.dock.reveal_target = target;
                     app.animating = true;
                 }
+                if fullscreen_suppressed(app) && app.dock.reveal <= 0.01 {
+                    set_window_hidden(hwnd, app, true);
+                }
+                let glow_changed = sync_edge_glow(app);
+                if glow_changed && !app.expanded && !app.window_hidden {
+                    let _ = app.gpu.render(&app.dock);
+                }
                 // A fullscreen app just left the foreground: apply any dock rebuild we
                 // deferred while it owned the screen (we keep the dock fully passive during
                 // fullscreen so we never kick a game out of exclusive mode).
@@ -3682,7 +4461,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         app.window_titles = titles;
                         app.title_matches = matches;
                         app.pending_rebuild = true;
-                    } else if let Err(error) = reload_with(hwnd, app, &running) {
+                    } else if let Err(error) = reload_with_options(
+                        hwnd,
+                        app,
+                        &running,
+                        false,
+                        should_preserve_window_preview_on_reload(hwnd),
+                    ) {
                         show_error(hwnd, "刷新窗口列表失败", error);
                     }
                 } else if titles != app.window_titles {
@@ -3693,6 +4478,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_TIMER if wparam.0 == TIMER_AGENT_SHIMMER => {
                 advance_agent_shimmer(hwnd, app);
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TIMER_WHEEL_AUDIO_RELEASE => {
+                let _ = KillTimer(hwnd, TIMER_WHEEL_AUDIO_RELEASE);
+                app.wheel_audio = None;
                 LRESULT(0)
             }
             WM_COPYDATA => {
@@ -3801,9 +4591,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 app.settings = settings;
                 app.agent_registry
                     .set_history_window(app.settings.agent_history_window_secs());
+                refresh_agent_palette(app);
                 app.dock.theme = app.settings.effective_theme();
                 app.dock.style = app.settings.dock_style;
                 app.dock.preferences = app.settings.layout;
+                sync_keep_awake(app);
+                let glow_changed = sync_edge_glow(app);
                 if previous_theme != app.dock.theme || previous_style != app.dock.style {
                     // Popups snapshot their owner's palette. Reopen them on the new
                     // preset rather than leaving mixed materials on screen.
@@ -3840,6 +4633,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 app.dock.reveal_target = target;
                 app.animating = true;
                 sync_agent_shimmer_timer(hwnd, app);
+                if glow_changed && !app.expanded && !app.window_hidden {
+                    let _ = app.gpu.render(&app.dock);
+                }
                 LRESULT(0)
             }
             window_preview::WM_PREVIEW_CLOSED | agent_popup::WM_AGENT_POPUP_CLOSED => {
@@ -3853,11 +4649,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
+            command_palette::WM_AGENT_PALETTE_ACTION => {
+                if let Some(request) = command_palette::take_agent_action() {
+                    activate_agent_palette_request(hwnd, app, request);
+                }
+                LRESULT(0)
+            }
             agent_popup::WM_AGENT_POPUP_ACTIVATED => {
-                if let Some(activation) = agent_popup::take_activation() {
+                for activation in agent_popup::take_activations() {
                     activate_popup_session(hwnd, app, activation);
                 }
-                if app.dock.cursor_x.is_none() {
+                if app.dock.cursor_x.is_none() && agent_popup::active_agent().is_none() {
                     app.dock.reveal_target = resting_target(app);
                     app.animating = true;
                 }
@@ -3872,6 +4674,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 app.settings = preferences::merge_preview(app.saved_settings, app.settings);
                 app.agent_registry
                     .set_history_window(app.settings.agent_history_window_secs());
+                refresh_agent_palette(app);
                 app.dock.theme = app.settings.effective_theme();
                 app.dock.style = app.settings.dock_style;
                 app.dock.preferences = app.settings.layout;
@@ -3952,6 +4755,42 @@ mod tests {
                 Some(wrong_pid),
                 None
             ));
+        }
+    }
+
+    #[test]
+    fn versioned_agent_activation_still_falls_through_to_activation() {
+        assert!(agent_intent_activates_session(
+            agent_popup::PopupIntent::Activate
+        ));
+        assert!(agent_intent_activates_session(
+            agent_popup::PopupIntent::ActivateAgent
+        ));
+        assert!(agent_intent_updates_read(
+            agent_popup::PopupIntent::Activate
+        ));
+        assert!(!agent_intent_updates_read(
+            agent_popup::PopupIntent::ActivateAgent
+        ));
+        assert!(!agent_activation_should_mark_read(
+            agent_popup::PopupIntent::Activate,
+            false
+        ));
+        assert!(agent_activation_should_mark_read(
+            agent_popup::PopupIntent::Activate,
+            true
+        ));
+        assert!(!agent_activation_should_mark_read(
+            agent_popup::PopupIntent::ActivateAgent,
+            true
+        ));
+        for intent in [
+            agent_popup::PopupIntent::Acknowledge,
+            agent_popup::PopupIntent::Dismiss,
+            agent_popup::PopupIntent::OpenCwd,
+            agent_popup::PopupIntent::CopyCwd,
+        ] {
+            assert!(!agent_intent_activates_session(intent));
         }
     }
 
@@ -4085,6 +4924,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn overflow_agent_keeps_the_same_launch_and_activation_identity() {
+        let mut overflow = pinned_item("DeepSeek Harness", r"C:\Tools\Custom Host.exe");
+        overflow.agent = Some(dock::AgentSlotInfo {
+            agent_id: "dsh".into(),
+            state: agent_state::AgentState::Waiting,
+            badge: Some("!".into()),
+            active_sessions: 0,
+            total_sessions: 1,
+            waiting_sessions: 1,
+        });
+        let overflow = [overflow];
+        let found = find_agent_item(&[], &overflow, "dsh").unwrap();
+        assert_eq!(found.path.as_deref(), Some(r"C:\Tools\Custom Host.exe"));
+        assert!(find_agent_item(&[], &[], "dsh").is_none());
+    }
+
     fn running_group(
         key: &str,
         label: &str,
@@ -4201,6 +5057,7 @@ mod tests {
             preferences::WM_SAVED,
             settings_window::WM_HOTKEY_STATUS,
             command_palette::WM_ENTRIES_READY,
+            command_palette::WM_AGENT_PALETTE_ACTION,
             drawer::WM_APP_ICONS_READY,
             tray::WM_TRAY,
             agent_state::WM_AGENT_SESSIONS_READY,
@@ -4572,5 +5429,76 @@ mod interaction_regression_tests {
             .filter(|it| it.agent.as_ref().is_some_and(|a| a.agent_id == "codex"))
             .count();
         assert_eq!(codex_count, 1);
+    }
+
+    #[test]
+    fn effective_keep_awake_mode_respects_manual_and_setting() {
+        assert_eq!(
+            keep_awake_mode_for_flags(false, true),
+            sysctl::KeepAwakeMode::FollowAgent
+        );
+        assert_eq!(
+            keep_awake_mode_for_flags(false, false),
+            sysctl::KeepAwakeMode::Off
+        );
+        assert_eq!(
+            keep_awake_mode_for_flags(true, true),
+            sysctl::KeepAwakeMode::Manual
+        );
+        assert_eq!(
+            keep_awake_mode_for_flags(true, false),
+            sysctl::KeepAwakeMode::Manual
+        );
+    }
+
+    #[test]
+    fn middle_click_only_launches_applications_and_shortcuts() {
+        assert!(can_middle_click_launch(
+            dock::ItemRole::Pinned,
+            content::ContentKind::Application,
+            true
+        ));
+        assert!(can_middle_click_launch(
+            dock::ItemRole::Running,
+            content::ContentKind::Shortcut,
+            true
+        ));
+        assert!(!can_middle_click_launch(
+            dock::ItemRole::Pinned,
+            content::ContentKind::Folder,
+            true
+        ));
+        assert!(!can_middle_click_launch(
+            dock::ItemRole::Pinned,
+            content::ContentKind::Application,
+            false
+        ));
+        assert!(!can_middle_click_launch(
+            dock::ItemRole::Control,
+            content::ContentKind::Application,
+            true
+        ));
+    }
+
+    #[test]
+    fn do_not_disturb_suppresses_agent_waiting_bounce() {
+        let mut prefs = settings::Settings::default();
+        assert!(should_bounce_agent_for(&prefs, false, false));
+        prefs.do_not_disturb = true;
+        assert!(!should_bounce_agent_for(&prefs, false, false));
+    }
+
+    #[test]
+    fn agent_popup_activation_drain_keeps_autohide_open_for_inplace_popup() {
+        let source = include_str!("main.rs");
+        let handler = source
+            .split_once("\n            agent_popup::WM_AGENT_POPUP_ACTIVATED => {")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n            settings_window::WM_PINS_CHANGED => {")
+            })
+            .map(|(handler, _)| handler)
+            .expect("WM_AGENT_POPUP_ACTIVATED handler");
+        assert!(handler.contains("agent_popup::take_activations()"));
+        assert!(handler.contains("agent_popup::active_agent().is_none()"));
     }
 }

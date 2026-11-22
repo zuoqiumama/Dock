@@ -122,6 +122,10 @@ pub struct Settings {
     /// How long idle Track B history remains visible. Zero keeps all history;
     /// active sessions, unread Done reminders and Track A windows are never hidden.
     pub agent_history_minutes: u32,
+    /// Prevent system sleep while at least one Track B Agent session is Running.
+    pub agent_keep_awake: bool,
+    /// Quiet mode: suppresses Agent Waiting bounce and collapsed-edge glow.
+    pub do_not_disturb: bool,
 }
 
 impl Settings {
@@ -176,6 +180,8 @@ impl Default for Settings {
             agent_shimmer: true,
             agent_bounce_waiting: true,
             agent_history_minutes: 30,
+            agent_keep_awake: true,
+            do_not_disturb: false,
         }
     }
 }
@@ -195,6 +201,8 @@ const HEADER: &str = "\
 # agent_shimmer = true | false       (faint slow shimmer on active Running agent icons)
 # agent_bounce_waiting = true | false (single gentle hop when an agent enters Waiting)
 # agent_history_minutes = 30         (idle history window; 0 = unlimited; active/Done always shown)
+# agent_keep_awake = true | false    (prevent system sleep while Track B agents are Running)
+# do_not_disturb = false             (suppress Agent bounce and collapsed-edge glow)
 ";
 
 fn settings_path() -> PathBuf {
@@ -312,6 +320,12 @@ fn parse_line_into(settings: &mut Settings, line: &str) {
                 settings.agent_history_minutes = v;
             }
         }
+        "agent_keep_awake" => {
+            settings.agent_keep_awake = value.eq_ignore_ascii_case("true");
+        }
+        "do_not_disturb" => {
+            settings.do_not_disturb = value.eq_ignore_ascii_case("true");
+        }
         _ => {}
     }
 }
@@ -331,11 +345,13 @@ pub fn save(settings: &Settings) -> io::Result<()> {
         settings.dock_style.as_str()
     );
     body.push_str(&format!(
-        "agent_zone_enabled = {}\nagent_shimmer = {}\nagent_bounce_waiting = {}\nagent_history_minutes = {}\n",
+        "agent_zone_enabled = {}\nagent_shimmer = {}\nagent_bounce_waiting = {}\nagent_history_minutes = {}\nagent_keep_awake = {}\ndo_not_disturb = {}\n",
         settings.agent_zone_enabled,
         settings.agent_shimmer,
         settings.agent_bounce_waiting,
-        settings.agent_history_minutes
+        settings.agent_history_minutes,
+        settings.agent_keep_awake,
+        settings.do_not_disturb
     ));
     body.push_str(&format!("icon_size = {}\nmagnification = {}\nbottom_gap = {}\nopacity = {}\npreview_delay_ms = {}\nreduce_motion = {}\nmonitor = {}\nsearch_hotkey = {}\nfollow_system = {}\nintellihide = {}\n",settings.layout.icon_size,settings.layout.magnification,settings.layout.bottom_gap,settings.layout.opacity,settings.layout.preview_delay_ms,settings.layout.reduce_motion,settings.monitor,settings.search_hotkey,settings.follow_system,settings.intellihide));
     crate::atomic::write(&path, body.as_bytes())
@@ -427,13 +443,15 @@ mod layout_settings_regression_tests {
         assert!(s.agent_bounce_waiting);
         assert_eq!(s.agent_history_minutes, 30);
         assert_eq!(s.agent_history_window_secs(), Some(1_800));
+        assert!(s.agent_keep_awake);
+        assert!(!s.do_not_disturb);
     }
 
     #[test]
     fn parses_agent_settings_flags() {
         let mut s = Settings::default();
         for line in
-            "agent_zone_enabled = false\nagent_shimmer = false\nagent_bounce_waiting = false"
+            "agent_zone_enabled = false\nagent_shimmer = false\nagent_bounce_waiting = false\nagent_keep_awake = false\ndo_not_disturb = true"
                 .lines()
         {
             parse_line_into(&mut s, line);
@@ -441,6 +459,8 @@ mod layout_settings_regression_tests {
         assert!(!s.agent_zone_enabled);
         assert!(!s.agent_shimmer);
         assert!(!s.agent_bounce_waiting);
+        assert!(!s.agent_keep_awake);
+        assert!(s.do_not_disturb);
 
         parse_line_into(&mut s, "agent_history_minutes = 1440");
         assert_eq!(s.agent_history_minutes, 1440);

@@ -1087,6 +1087,13 @@ pub unsafe fn draw(
 
     dc.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
 
+    if dock.collapsed_strip {
+        if let Some(state) = dock.edge_glow {
+            draw_edge_glow(dc, brush, &frame, dock, &palette, state, dock.strip_h, 1.0);
+        }
+        return;
+    }
+
     draw_container(
         dc,
         brush,
@@ -1556,6 +1563,118 @@ pub unsafe fn draw(
         }
     }
     dc.SetTransform(&IDENTITY);
+    if dock.reveal < 0.65 {
+        if let Some(state) = dock.edge_glow {
+            let fade = ((0.65 - dock.reveal) / 0.65).clamp(0.0, 1.0);
+            draw_edge_glow(dc, brush, &frame, dock, &palette, state, dock.win_h, fade);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EdgeGlowSpec {
+    rgb: (f32, f32, f32),
+    core_alpha: f32,
+    mid_alpha: f32,
+    halo_alpha: f32,
+    left: f32,
+    right: f32,
+    bottom_y: f32,
+}
+
+fn edge_glow_spec(
+    frame: &crate::dock::Frame,
+    dock: &Dock,
+    palette: &AgentTheme,
+    state: AgentState,
+    bottom_y: f32,
+    fade: f32,
+) -> Option<EdgeGlowSpec> {
+    if fade <= 0.01 || bottom_y <= 0.5 {
+        return None;
+    }
+    let (rgb, core_alpha, mid_alpha, halo_alpha) = match state {
+        AgentState::Waiting => (palette.waiting_rgb, 0.90, 0.44, 0.16),
+        AgentState::Error => (palette.error_rgb, 0.88, 0.42, 0.15),
+        AgentState::Running => (palette.running_rgb, 0.72, 0.30, 0.12),
+        AgentState::Done | AgentState::Idle => return None,
+    };
+    let dpi = dock.dpi.max(1.0);
+    let pill_l = frame.pill.0.max(0.0);
+    let pill_r = frame.pill.2.min(dock.win_w);
+    let span = pill_r - pill_l;
+    if span <= 4.0 {
+        return None;
+    }
+    let inset = if span > 48.0 * dpi {
+        (span * 0.08).clamp(8.0 * dpi, 24.0 * dpi)
+    } else {
+        0.0
+    };
+    let left = pill_l + inset;
+    let right = pill_r - inset;
+    (right > left + 2.0).then_some(EdgeGlowSpec {
+        rgb,
+        core_alpha: core_alpha * fade,
+        mid_alpha: mid_alpha * fade,
+        halo_alpha: halo_alpha * fade,
+        left,
+        right,
+        bottom_y,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_edge_glow(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    frame: &crate::dock::Frame,
+    dock: &Dock,
+    palette: &AgentTheme,
+    state: AgentState,
+    bottom_y: f32,
+    fade: f32,
+) {
+    let Some(spec) = edge_glow_spec(frame, dock, palette, state, bottom_y, fade) else {
+        return;
+    };
+    let dpi = dock.dpi.max(1.0);
+    let span = spec.right - spec.left;
+    let layers = [
+        (0.0, (4.4 * dpi).min(spec.bottom_y), spec.halo_alpha),
+        (
+            (span * 0.06).min(12.0 * dpi),
+            (2.6 * dpi).min(spec.bottom_y),
+            spec.mid_alpha,
+        ),
+        (
+            (span * 0.14).min(26.0 * dpi),
+            (1.4 * dpi).min(spec.bottom_y),
+            spec.core_alpha,
+        ),
+    ];
+    for (inset, height, alpha) in layers {
+        let l = spec.left + inset;
+        let r = spec.right - inset;
+        if r <= l || height <= 0.2 || alpha <= 0.005 {
+            continue;
+        }
+        let radius = height * 0.5;
+        brush.SetColor(&color(spec.rgb.0, spec.rgb.1, spec.rgb.2, alpha));
+        dc.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: l,
+                    top: (spec.bottom_y - height).max(0.0),
+                    right: r,
+                    bottom: spec.bottom_y,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            },
+            brush,
+        );
+    }
 }
 
 fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
@@ -2460,5 +2579,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn edge_glow_spec_omits_done_and_idle_and_fits_collapsed_strip() {
+        let items = vec![
+            test_item(ItemRole::Start, None, None),
+            test_item(ItemRole::Pinned, Some("C:\\App1.exe"), None),
+            test_item(ItemRole::Control, None, None),
+        ];
+        let mut dock = Dock::new(items, 1.5, 1200.0, 200.0, ThemePreset::Glass);
+        dock.collapsed_strip = true;
+        let frame = dock.frame();
+        let palette = dock.theme.agent_palette();
+
+        assert!(
+            edge_glow_spec(&frame, &dock, &palette, AgentState::Idle, dock.strip_h, 1.0).is_none()
+        );
+        assert!(
+            edge_glow_spec(&frame, &dock, &palette, AgentState::Done, dock.strip_h, 1.0).is_none()
+        );
+
+        let waiting = edge_glow_spec(
+            &frame,
+            &dock,
+            &palette,
+            AgentState::Waiting,
+            dock.strip_h,
+            1.0,
+        )
+        .expect("waiting glow");
+        let error = edge_glow_spec(
+            &frame,
+            &dock,
+            &palette,
+            AgentState::Error,
+            dock.strip_h,
+            1.0,
+        )
+        .expect("error glow");
+        let running = edge_glow_spec(
+            &frame,
+            &dock,
+            &palette,
+            AgentState::Running,
+            dock.strip_h,
+            1.0,
+        )
+        .expect("running glow");
+
+        assert_eq!(waiting.rgb, palette.waiting_rgb);
+        assert_eq!(error.rgb, palette.error_rgb);
+        assert_eq!(running.rgb, palette.running_rgb);
+        assert!(waiting.core_alpha > running.core_alpha);
+        assert!(waiting.left >= frame.pill.0 && waiting.right <= frame.pill.2);
+        assert_eq!(waiting.bottom_y, dock.strip_h);
     }
 }

@@ -28,9 +28,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, ReleaseCapture, SetCapture, VK_ESCAPE,
+    EnableWindow, ReleaseCapture, SetCapture, VK_ESCAPE, VK_LEFT, VK_RIGHT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -39,6 +40,7 @@ use crate::content::fallback_visual;
 use crate::desktop_scan::{self, Pidl};
 use crate::drawer_layout::{self, Layout, Section, SectionKind};
 use crate::glass::Glass;
+use crate::menu_style::MenuIcon;
 use crate::theme::SurfaceTheme;
 
 /// Cursor travel (device px) before a press turns into a drag rather than a click.
@@ -78,15 +80,15 @@ struct ReopenGuard {
 }
 
 // --- layout, in logical px @96dpi (multiplied by dpi for device px) ---
-const LPAD: f32 = 14.0; // left/right padding
-const BPAD: f32 = 14.0; // bottom padding
-const HEADER_H: f32 = 66.0; // title row above the grid
+const LPAD: f32 = 16.0; // left/right padding
+const BPAD: f32 = 10.0; // bottom padding below the fixed footer
+const HEADER_H: f32 = 90.0; // title and search above the grid
 const COLS: usize = 5;
-const CELL_W: f32 = 92.0;
-const CELL_H: f32 = 94.0;
-const ICON: f32 = 46.0;
-const GAP_X: f32 = 6.0;
-const GAP_Y: f32 = 6.0;
+const CELL_W: f32 = 86.0;
+const CELL_H: f32 = 69.0;
+const ICON: f32 = 34.0;
+const GAP_X: f32 = 4.0;
+const GAP_Y: f32 = 2.0;
 const OPEN_ANIM_SECS: f32 = 0.26;
 const CLOSE_ANIM_SECS: f32 = 0.13;
 /// How far (device px @96dpi) the panel rises into place as it pops open.
@@ -96,9 +98,9 @@ const HEADER_RISE: f32 = 6.0;
 /// Seconds the open "cascade" front takes to sweep top→bottom across the viewport,
 /// so headers and tiles assemble as one wave instead of a flat per-index stagger.
 const WAVE_SECS: f32 = 0.09;
-const SECTION_H: f32 = 30.0; // per-category header row height
+const SECTION_H: f32 = 26.0; // per-category header row height
 const SECTION_GAP: f32 = 6.0; // vertical gap between category sections
-const ADD_H: f32 = 34.0; // the "new category" button row at the bottom
+const ADD_H: f32 = 34.0; // fixed footer with the "new category" button
 /// Ignore a re-open landing right after a click-away close (avoids button-toggle flicker).
 const REOPEN_GUARD_MS: u32 = 220;
 
@@ -117,6 +119,8 @@ const ID_CTX_UNCATEGORIZED: usize = 3104;
 const ID_CTX_NEW_CATEGORY: usize = 3105;
 const ID_CTX_RESTORE: usize = 3106;
 const ID_CTX_REFRESH: usize = 3107;
+const ID_CTX_CATEGORIES: usize = 3108;
+const ID_CTX_BACK: usize = 3109;
 const ID_CTX_CATEGORY_BASE: usize = 3200;
 
 static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -176,6 +180,7 @@ impl Entry {
 enum DrawerAction {
     None,
     Rename(usize),
+    CreateCategory(Option<String>),
     Launch(LaunchTarget),
 }
 
@@ -222,7 +227,8 @@ struct Drawer {
     brush: ID2D1SolidColorBrush,
     title: IDWriteTextFormat,
     section: IDWriteTextFormat,
-    center: IDWriteTextFormat,
+    count: IDWriteTextFormat,
+    icons: IDWriteTextFormat,
     label: IDWriteTextFormat,
     glyph: IDWriteTextFormat,
     entries: Vec<Entry>,
@@ -243,6 +249,7 @@ struct Drawer {
     scroll: f32,
     max_scroll: f32,
     hovered: i32, // hovered cell index (into layout.cells), -1 = none
+    add_hovered: bool,
     drag: Option<DragState>,
     editing: bool, // a rename/new-category popup is open → don't dismiss on deactivate
     menu_open: bool,
@@ -384,6 +391,7 @@ fn panel_transform(motion: PanelMotion, anchor_x: f32, height: f32, dpi: f32) ->
     scale_about(scale, anchor_x, height, dy)
 }
 
+#[cfg(test)]
 fn transform_point(m: Matrix3x2, x: f32, y: f32) -> (f32, f32) {
     (x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32)
 }
@@ -441,7 +449,6 @@ fn metrics(width: f32, dpi: f32) -> drawer_layout::Metrics {
         gap_y: s(GAP_Y),
         header_h: s(SECTION_H),
         section_gap: s(SECTION_GAP),
-        add_h: s(ADD_H),
     }
 }
 
@@ -541,7 +548,7 @@ impl Drawer {
 
     /// Per-row open progress (0→1) for a content-space element at vertical `content_top`.
     /// Elements near the top of the viewport start first and lower ones follow, so the
-    /// whole drawer — section headers, tiles and the add button — assembles as a single
+    /// scrollable content — section headers and tiles — assembles as a single
     /// top-to-bottom wave. Closing and reopened panels keep the content assembled.
     fn row_progress(&self, elapsed: f32, content_top: f32) -> f32 {
         if self.reduced_motion || self.closing || self.cascade_suppressed {
@@ -601,17 +608,10 @@ impl Drawer {
     }
 
     /// True if a client-space point is over the "new category" button.
-    fn hit_add_button(&self, x: f32, y: f32, motion: PanelMotion, elapsed: f32) -> bool {
-        let Some((cx, cy)) = self.content_point(x, y, motion) else {
-            return false;
-        };
-        let progress = self.row_progress(elapsed, self.layout.add_button.top);
-        let button = risen_rect(
-            to_d2d(self.layout.add_button),
-            progress,
-            HEADER_RISE * self.dpi,
-        );
-        in_rect(&button, cx, cy)
+    fn hit_add_button(&self, x: f32, y: f32, motion: PanelMotion) -> bool {
+        inverse_transform_point(self.base_transform(motion), x, y).is_some_and(|(cx, cy)| {
+            in_rect(&footer_button(self.width, self.height, self.dpi), cx, cy)
+        })
     }
 
     /// A custom category's rename/delete button under a client-space point, returned as
@@ -639,6 +639,17 @@ impl Drawer {
         }
         None
     }
+}
+
+fn footer_button(width: f32, height: f32, dpi: f32) -> D2D_RECT_F {
+    let left = LPAD * dpi;
+    let bottom = height - BPAD * dpi;
+    rect(
+        left,
+        bottom - ADD_H * dpi,
+        (left + 108.0 * dpi).min(width - left),
+        bottom,
+    )
 }
 
 /// The (rename, delete) button rectangles at the right edge of a section header.
@@ -971,14 +982,16 @@ unsafe fn draw_cell(
             dc,
             &panel.brush,
             cell,
-            12.0 * dpi,
+            8.0 * dpi,
             material_color(panel.material.hover_rgb, panel.material.hover_alpha * a),
         );
     }
+    let icon_w = s(ICON).min((cell.right - cell.left).max(0.0));
+    let center = (cell.left + cell.right) * 0.5;
     let icon_box = rect(
-        cell.left + (s(CELL_W) - s(ICON)) / 2.0,
+        center - icon_w / 2.0,
         cell.top + s(8.0),
-        cell.right - (s(CELL_W) - s(ICON)) / 2.0,
+        center + icon_w / 2.0,
         cell.top + s(8.0) + s(ICON),
     );
     match &entry.icon {
@@ -1043,44 +1056,24 @@ unsafe fn render(panel: &Drawer) {
     // appears to grow *out of the button that summoned it*. Close reverses the same
     // transform, keeping the motion spatial instead of snapping away.
     let base = panel.base_transform(motion);
-    let open_scale = base.M11;
 
     dc.BeginDraw();
     dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
     dc.SetTransform(&base);
 
-    // --- glass background ---
+    // The card is opaque at rest. The opening animation still fades the whole panel.
     let bg = rect(
         0.5 * dpi,
         0.5 * dpi,
         panel.width - 0.5 * dpi,
         panel.height - 0.5 * dpi,
     );
-    let bg_top_left = transform_point(base, bg.left, bg.top);
-    let bg_bottom_right = transform_point(base, bg.right, bg.bottom);
-    let _ = panel.glass.update_backdrop(
-        (
-            bg_top_left.0,
-            bg_top_left.1,
-            bg_bottom_right.0,
-            bg_bottom_right.1,
-        ),
-        panel.material.radius * dpi * open_scale,
-        if panel.material.backdrop { a } else { 0.0 },
-    );
-    // An update can disable a lost/unsupported compositor surface. Check after
-    // updating so even that frame gets an opaque, readable fallback.
-    let background_alpha = if panel.material.backdrop && !panel.glass.has_backdrop() {
-        0.98
-    } else {
-        panel.material.alpha
-    };
     fill_round(
         dc,
         &panel.brush,
         bg,
         panel.material.radius * dpi,
-        material_color(panel.material.rgb, background_alpha * a),
+        material_color(panel.material.rgb, panel.material.alpha * a),
     );
     panel.brush.SetColor(&material_color(
         panel.material.border_rgb,
@@ -1098,35 +1091,44 @@ unsafe fn render(panel: &Drawer) {
     );
 
     // --- header title ---
-    let header = rect(s(LPAD), s(8.0), panel.width - s(LPAD), s(31.0));
-    let title = if panel.entries.is_empty() {
-        "桌面".to_string()
-    } else {
-        panel
-            .notice
-            .clone()
-            .unwrap_or_else(|| format!("桌面 · {} 个程序", panel.entries.len()))
-    };
+    let right = panel.width - s(LPAD);
+    let split = (right - s(84.0)).max(panel.width * 0.52);
+    let header = rect(s(LPAD), s(13.0), split, s(42.0));
     draw_text(
         dc,
         &panel.brush,
-        &title,
+        panel.notice.as_deref().unwrap_or("程序抽屉"),
         &panel.title,
         header,
         material_color(panel.material.text_rgb, a),
         false,
     );
+    let count = if panel.query.is_empty() {
+        format!("{} 个程序", panel.entries.len())
+    } else {
+        format!("{} 项结果", panel.layout.cells.len())
+    };
+    if panel.notice.is_none() {
+        draw_text(
+            dc,
+            &panel.brush,
+            &count,
+            &panel.count,
+            rect(split, header.top, right, header.bottom),
+            material_color(panel.material.muted_rgb, a),
+            false,
+        );
+    }
 
-    let query_rect = rect(s(LPAD), s(34.0), panel.width - s(LPAD), s(61.0));
+    let query_rect = rect(s(LPAD), s(48.0), right, s(81.0));
     let search_text = if panel.query.is_empty() {
-        "搜索应用，支持拼音 / 首字母"
+        "搜索应用，支持拼音和首字母"
     } else {
         &panel.query
     };
-    panel.brush.SetColor(&material_color(
-        panel.material.hover_rgb,
-        panel.material.hover_alpha * a,
-    ));
+    panel
+        .brush
+        .SetColor(&material_color(panel.material.muted_rgb, 0.075 * a));
     dc.FillRoundedRectangle(
         &D2D1_ROUNDED_RECT {
             rect: query_rect,
@@ -1135,43 +1137,75 @@ unsafe fn render(panel: &Drawer) {
         },
         &panel.brush,
     );
+    panel
+        .brush
+        .SetColor(&material_color(panel.material.muted_rgb, 0.18 * a));
+    dc.DrawRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: query_rect,
+            radiusX: s(8.0),
+            radiusY: s(8.0),
+        },
+        &panel.brush,
+        s(1.0),
+        None,
+    );
+    let search_icon = rect(
+        s(LPAD + 6.0),
+        query_rect.top,
+        s(LPAD + 29.0),
+        query_rect.bottom,
+    );
+    draw_text(
+        dc,
+        &panel.brush,
+        "\u{E721}",
+        &panel.icons,
+        search_icon,
+        material_color(panel.material.muted_rgb, a),
+        false,
+    );
     draw_text(
         dc,
         &panel.brush,
         search_text,
         &panel.section,
-        query_rect,
-        material_color(panel.material.muted_rgb, a),
+        rect(
+            search_icon.right + s(4.0),
+            query_rect.top,
+            right - s(8.0),
+            query_rect.bottom,
+        ),
+        material_color(
+            if panel.query.is_empty() {
+                panel.material.muted_rgb
+            } else {
+                panel.material.text_rgb
+            },
+            a,
+        ),
         false,
     );
-    if panel.entries.is_empty() {
+    if panel.layout.cells.is_empty() && (!panel.query.is_empty() || panel.sections.is_empty()) {
         let empty = rect(
             s(LPAD),
-            panel.grid_top(),
-            panel.width - s(LPAD),
-            panel.height - s(BPAD),
+            panel.grid_top() + s(4.0),
+            right,
+            panel.grid_top() + panel.viewport_h,
         );
         draw_text(
             dc,
             &panel.brush,
-            "桌面上没有程序",
-            &panel.label,
+            if panel.query.is_empty() {
+                "桌面上没有程序"
+            } else {
+                "没有匹配的应用"
+            },
+            &panel.section,
             empty,
             material_color(panel.material.muted_rgb, a),
             false,
         );
-        dc.SetTransform(&Matrix3x2::identity());
-        if let Err(error) = panel.glass.present() {
-            let source = HWND(PANEL_HWND.load(Ordering::Relaxed) as *mut c_void);
-            crate::glass::report_present_error(
-                panel.owner,
-                source,
-                "应用抽屉 GPU 呈现失败",
-                error,
-                &RENDER_ERROR_POSTED,
-            );
-        }
-        return;
     }
 
     // --- scrollable categorized content (clipped to the viewport, translated by scroll) ---
@@ -1254,8 +1288,8 @@ unsafe fn render(panel: &Drawer) {
             draw_text(
                 dc,
                 &panel.brush,
-                "\u{270E}",
-                &panel.center,
+                "\u{E70F}",
+                &panel.icons,
                 ren,
                 material_color(panel.material.muted_rgb, 0.9 * ha),
                 false,
@@ -1263,10 +1297,10 @@ unsafe fn render(panel: &Drawer) {
             draw_text(
                 dc,
                 &panel.brush,
-                "\u{2715}",
-                &panel.center,
+                "\u{E74D}",
+                &panel.icons,
                 del,
-                rgba(0.90, 0.62, 0.62, 0.7 * ha),
+                material_color(panel.material.muted_rgb, ha),
                 false,
             );
         }
@@ -1294,41 +1328,44 @@ unsafe fn render(panel: &Drawer) {
         );
     }
 
-    // "new category" button at the bottom of the content (last to ride the wave in)
-    let ab0 = to_d2d(panel.layout.add_button);
-    if ab0.bottom >= vis_top && ab0.top <= vis_bot {
-        let abp = panel.row_progress(elapsed, panel.layout.add_button.top);
-        let aba = a * abp;
-        let ab = risen_rect(ab0, abp, s(HEADER_RISE));
-        let round = D2D1_ROUNDED_RECT {
-            rect: ab,
-            radiusX: s(10.0),
-            radiusY: s(10.0),
-        };
-        panel.brush.SetColor(&material_color(
-            panel.material.hover_rgb,
-            panel.material.hover_alpha * 0.4 * aba,
-        ));
-        dc.FillRoundedRectangle(&round, &panel.brush);
-        panel.brush.SetColor(&material_color(
-            panel.material.border_rgb,
-            panel.material.border_alpha * 0.45 * aba,
-        ));
-        dc.DrawRoundedRectangle(&round, &panel.brush, s(1.0), None);
-        let txt = rect(ab.left + s(10.0), ab.top, ab.right - s(10.0), ab.bottom);
-        draw_text(
-            dc,
-            &panel.brush,
-            "＋  新建分类",
-            &panel.section,
-            txt,
-            material_color(panel.material.muted_rgb, aba),
-            false,
-        );
-    }
-
     dc.SetTransform(&base);
     dc.PopAxisAlignedClip();
+
+    let footer = footer_button(panel.width, panel.height, dpi);
+    panel.brush.SetColor(&material_color(
+        panel.material.muted_rgb,
+        panel.material.divider_alpha * a,
+    ));
+    dc.FillRectangle(
+        &rect(s(LPAD), footer.top - s(4.0), right, footer.top - s(3.0)),
+        &panel.brush,
+    );
+    if panel.add_hovered {
+        fill_round(
+            dc,
+            &panel.brush,
+            footer,
+            s(8.0),
+            material_color(panel.material.hover_rgb, panel.material.hover_alpha * a),
+        );
+    }
+    let plus = rect(
+        footer.left + s(3.0),
+        footer.top,
+        footer.left + s(26.0),
+        footer.bottom,
+    );
+    let ink = material_color(panel.material.accent_rgb, a);
+    draw_text(dc, &panel.brush, "\u{E710}", &panel.icons, plus, ink, false);
+    draw_text(
+        dc,
+        &panel.brush,
+        "新建分类",
+        &panel.section,
+        rect(plus.right + s(3.0), footer.top, footer.right, footer.bottom),
+        ink,
+        false,
+    );
 
     // --- slim scrollbar indicator (only when there's overflow) ---
     if panel.max_scroll > 0.5 {
@@ -1516,13 +1553,15 @@ unsafe fn on_move(panel: &mut Drawer, x: f32, y: f32) {
         .hit_cell(x, y, motion, elapsed)
         .map(|i| i as i32)
         .unwrap_or(-1);
-    if hovered != panel.hovered {
+    let add_hovered = panel.hit_add_button(x, y, motion);
+    if hovered != panel.hovered || add_hovered != panel.add_hovered {
         panel.hovered = hovered;
+        panel.add_hovered = add_hovered;
         render(panel);
     }
 }
 
-/// Create a new category (a generic name) and immediately open its rename prompt.
+/// Persist a category edit or restore the last saved state on failure.
 unsafe fn persist_categories(panel: &mut Drawer) -> bool {
     match categories::save(&panel.categories) {
         Ok(()) => {
@@ -1539,19 +1578,6 @@ unsafe fn persist_categories(panel: &mut Drawer) -> bool {
     }
 }
 
-unsafe fn add_category(panel: &mut Drawer) -> DrawerAction {
-    let n = panel.categories.categories.len() + 1;
-    let idx = panel.categories.add(&format!("新分类 {n}"));
-    if !persist_categories(panel) {
-        panel.relayout();
-        render(panel);
-        return DrawerAction::None;
-    }
-    panel.relayout();
-    render(panel);
-    DrawerAction::Rename(idx)
-}
-
 unsafe fn append_menu_item(menu: HMENU, id: usize, text: &str, enabled: bool) {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let flags = if enabled {
@@ -1560,11 +1586,6 @@ unsafe fn append_menu_item(menu: HMENU, id: usize, text: &str, enabled: bool) {
         MF_STRING | MF_GRAYED
     };
     let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
-}
-
-unsafe fn append_submenu(menu: HMENU, submenu: HMENU, text: &str) {
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let _ = AppendMenuW(menu, MF_POPUP, submenu.0 as usize, PCWSTR(wide.as_ptr()));
 }
 
 fn path_is_pinned(path: &str) -> bool {
@@ -1643,45 +1664,83 @@ unsafe fn move_entry_to_category(panel: &mut Drawer, entry: usize, target: Optio
     render(panel);
 }
 
-unsafe fn move_entry_to_new_category(panel: &mut Drawer, entry: usize) -> DrawerAction {
-    let Some(item) = panel.entries.get(entry) else {
-        return DrawerAction::None;
-    };
-    let key = item.key.clone();
-    let n = panel.categories.categories.len() + 1;
-    let idx = panel.categories.add(&format!("新分类 {n}"));
-    panel.categories.move_item(&key, Some(idx), 0);
-    if !persist_categories(panel) {
-        panel.relayout();
-        render(panel);
-        return DrawerAction::None;
-    }
-    panel.relayout();
-    render(panel);
-    DrawerAction::Rename(idx)
-}
-
 fn entry_index_for_key(entries: &[Entry], key: &str) -> Option<usize> {
     entries.iter().position(|entry| entry.key == key)
 }
 
-unsafe fn show_entry_menu(session: &mut DrawerSession, entry_key: &str) {
-    let hwnd = session.hwnd;
-    let (menu, owner) = {
-        let Some(panel) = session.state().filter(|panel| !panel.closing) else {
-            return;
-        };
-        let Some(entry) = entry_index_for_key(&panel.entries, entry_key) else {
-            return;
-        };
-        let Some(item) = panel.entries.get(entry) else {
-            return;
-        };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryMenuPage {
+    Actions,
+    Categories,
+}
+
+impl EntryMenuPage {
+    fn navigation_key(self, key: usize, categories_selected: bool) -> usize {
+        match self {
+            Self::Actions if key == VK_RIGHT.0 as usize && categories_selected => ID_CTX_CATEGORIES,
+            Self::Categories if key == VK_LEFT.0 as usize || key == VK_ESCAPE.0 as usize => {
+                ID_CTX_BACK
+            }
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EntryMenuKeys {
+    menu: HMENU,
+    page: EntryMenuPage,
+    command: usize,
+}
+
+thread_local! {
+    static ENTRY_MENU_KEYS: std::cell::Cell<Option<EntryMenuKeys>> = const { std::cell::Cell::new(None) };
+}
+
+// Win32 owns the modal loop. Intercept only the keys that switch drawer menu pages.
+unsafe extern "system" fn entry_menu_filter(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == MSGF_MENU as i32 && lparam.0 != 0 {
+        let msg = &*(lparam.0 as *const MSG);
+        if msg.message == WM_KEYDOWN {
+            if let Some(mut keys) = ENTRY_MENU_KEYS.get().filter(|keys| keys.command == 0) {
+                let selected =
+                    keys.page == EntryMenuPage::Actions && msg.wParam.0 == VK_RIGHT.0 as usize && {
+                        let state = GetMenuState(keys.menu, ID_CTX_CATEGORIES as u32, MF_BYCOMMAND);
+                        state != u32::MAX && state & MF_HILITE.0 != 0
+                    };
+                let command = keys.page.navigation_key(msg.wParam.0, selected);
+                if command != 0 && EndMenu().is_ok() {
+                    keys.command = command;
+                    ENTRY_MENU_KEYS.set(Some(keys));
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+fn entry_menu_icon(id: u32) -> Option<MenuIcon> {
+    match id as usize {
+        ID_CTX_OPEN => Some(MenuIcon::Open),
+        ID_CTX_PIN => Some(MenuIcon::Pin),
+        ID_CTX_HIDE => Some(MenuIcon::Remove),
+        ID_CTX_BACK => Some(MenuIcon::Back),
+        ID_CTX_NEW_CATEGORY => Some(MenuIcon::Add),
+        ID_CTX_CATEGORIES | ID_CTX_UNCATEGORIZED | ID_CTX_CATEGORY_BASE.. => Some(MenuIcon::Folder),
+        _ => None,
+    }
+}
+
+unsafe fn build_entry_menu(
+    page: EntryMenuPage,
+    item: &Entry,
+    categories: &Categories,
+) -> Result<HMENU> {
+    let menu = CreatePopupMenu()?;
+    if page == EntryMenuPage::Actions {
         let can_pin_path = item.path.as_deref();
         let already_pinned = can_pin_path.is_some_and(path_is_pinned);
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
-        };
         append_menu_item(menu, ID_CTX_OPEN, "打开", true);
         append_menu_item(
             menu,
@@ -1694,39 +1753,102 @@ unsafe fn show_entry_menu(session: &mut DrawerSession, entry_key: &str) {
             can_pin_path.is_some() && !already_pinned,
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        append_menu_item(menu, ID_CTX_CATEGORIES, "放入分类\t›", true);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         append_menu_item(menu, ID_CTX_HIDE, "移除该程序", true);
+        return Ok(menu);
+    }
+    append_menu_item(menu, ID_CTX_BACK, "返回上一级", true);
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    append_menu_item(menu, ID_CTX_UNCATEGORIZED, "未分类", true);
+    for (index, category) in categories.categories.iter().enumerate() {
+        let label = category
+            .name
+            .replace(['\t', '\n', '\r'], " ")
+            .replace('&', "&&");
+        append_menu_item(menu, ID_CTX_CATEGORY_BASE + index, &label, true);
+    }
+    let current = categories
+        .category_of(&item.key)
+        .map_or(ID_CTX_UNCATEGORIZED, |index| ID_CTX_CATEGORY_BASE + index);
+    CheckMenuItem(menu, current as u32, MF_BYCOMMAND.0 | MF_CHECKED.0);
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    append_menu_item(menu, ID_CTX_NEW_CATEGORY, "新建分类…", true);
+    Ok(menu)
+}
 
-        if let Ok(cat_menu) = CreatePopupMenu() {
-            append_menu_item(cat_menu, ID_CTX_UNCATEGORIZED, "未分类", true);
-            if !panel.categories.categories.is_empty() {
-                let _ = AppendMenuW(cat_menu, MF_SEPARATOR, 0, PCWSTR::null());
-            }
-            for (ci, cat) in panel.categories.categories.iter().enumerate() {
-                append_menu_item(cat_menu, ID_CTX_CATEGORY_BASE + ci, &cat.name, true);
-            }
-            let _ = AppendMenuW(cat_menu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_menu_item(cat_menu, ID_CTX_NEW_CATEGORY, "新建分类...", true);
-            append_submenu(menu, cat_menu, "放入分类");
-        }
-        panel.menu_open = true;
-        (menu, panel.owner)
-    };
-
-    let mut pt = POINT::default();
-    let _ = GetCursorPos(&mut pt);
-    let _ = SetForegroundWindow(hwnd);
-    let menu_style = crate::menu_style::style(menu, crate::dock_theme(owner), hwnd);
+unsafe fn track_entry_menu(menu: HMENU, page: EntryMenuPage, hwnd: HWND, pt: POINT) -> usize {
+    let previous = ENTRY_MENU_KEYS.replace(Some(EntryMenuKeys {
+        menu,
+        page,
+        command: 0,
+    }));
+    let hook = SetWindowsHookExW(
+        WH_MSGFILTER,
+        Some(entry_menu_filter),
+        HINSTANCE::default(),
+        GetCurrentThreadId(),
+    );
     let cmd = TrackPopupMenu(
         menu,
-        TPM_RIGHTBUTTON | TPM_RETURNCMD,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NOANIMATION,
         pt.x,
         pt.y,
         0,
         hwnd,
         None,
     );
-    drop(menu_style);
-    let _ = DestroyMenu(menu);
+    if let Ok(hook) = hook {
+        let _ = UnhookWindowsHookEx(hook);
+    }
+    let keyboard_command = ENTRY_MENU_KEYS
+        .replace(previous)
+        .map_or(0, |keys| keys.command);
+    if keyboard_command == 0 {
+        cmd.0 as usize
+    } else {
+        keyboard_command
+    }
+}
+
+unsafe fn show_entry_menu(session: &mut DrawerSession, entry_key: &str) {
+    let hwnd = session.hwnd;
+    let mut pt = POINT::default();
+    if GetCursorPos(&mut pt).is_err() {
+        return;
+    }
+    let Some(panel) = session
+        .state()
+        .filter(|panel| !panel.closing && !panel.menu_open)
+    else {
+        return;
+    };
+    panel.menu_open = true;
+    let _ = SetForegroundWindow(hwnd);
+
+    let mut page = EntryMenuPage::Actions;
+    let cmd = loop {
+        let Some(panel) = session.state().filter(|panel| !panel.closing) else {
+            break 0;
+        };
+        let Some(entry) = entry_index_for_key(&panel.entries, entry_key) else {
+            break 0;
+        };
+        let owner = panel.owner;
+        let Ok(menu) = build_entry_menu(page, &panel.entries[entry], &panel.categories) else {
+            break 0;
+        };
+        let menu_style =
+            crate::menu_style::style_drawer(menu, crate::dock_theme(owner), hwnd, entry_menu_icon);
+        let cmd = track_entry_menu(menu, page, hwnd, pt);
+        drop(menu_style);
+        let _ = DestroyMenu(menu);
+        page = match (page, cmd) {
+            (EntryMenuPage::Actions, ID_CTX_CATEGORIES) => EntryMenuPage::Categories,
+            (EntryMenuPage::Categories, ID_CTX_BACK) => EntryMenuPage::Actions,
+            _ => break cmd,
+        };
+    };
 
     let action = {
         let Some(panel) = session.state() else { return };
@@ -1738,7 +1860,7 @@ unsafe fn show_entry_menu(session: &mut DrawerSession, entry_key: &str) {
             apply_pending_desktop_refresh(hwnd, panel);
             return;
         };
-        match cmd.0 as usize {
+        match cmd {
             ID_CTX_OPEN => DrawerAction::Launch(panel.entries[entry].launch_target()),
             ID_CTX_PIN => {
                 pin_entry_to_dock(panel, entry);
@@ -1749,13 +1871,17 @@ unsafe fn show_entry_menu(session: &mut DrawerSession, entry_key: &str) {
                 DrawerAction::None
             }
             ID_CTX_UNCATEGORIZED => {
-                move_entry_to_category(panel, entry, None);
+                if panel.categories.category_of(entry_key).is_some() {
+                    move_entry_to_category(panel, entry, None);
+                }
                 DrawerAction::None
             }
-            ID_CTX_NEW_CATEGORY => move_entry_to_new_category(panel, entry),
+            ID_CTX_NEW_CATEGORY => DrawerAction::CreateCategory(Some(entry_key.to_owned())),
             id if id >= ID_CTX_CATEGORY_BASE => {
                 let category = id - ID_CTX_CATEGORY_BASE;
-                if category < panel.categories.categories.len() {
+                if category < panel.categories.categories.len()
+                    && panel.categories.category_of(entry_key) != Some(category)
+                {
                     move_entry_to_category(panel, entry, Some(category));
                 }
                 DrawerAction::None
@@ -1769,7 +1895,10 @@ unsafe fn show_entry_menu(session: &mut DrawerSession, entry_key: &str) {
 unsafe fn show_background_menu(session: &mut DrawerSession) {
     let hwnd = session.hwnd;
     let (menu, owner) = {
-        let Some(panel) = session.state().filter(|panel| !panel.closing) else {
+        let Some(panel) = session
+            .state()
+            .filter(|panel| !panel.closing && !panel.menu_open)
+        else {
             return;
         };
         let Ok(menu) = CreatePopupMenu() else {
@@ -1810,7 +1939,7 @@ unsafe fn show_background_menu(session: &mut DrawerSession) {
             return;
         }
         match cmd.0 as usize {
-            ID_CTX_NEW_CATEGORY => add_category(panel),
+            ID_CTX_NEW_CATEGORY => DrawerAction::CreateCategory(None),
             ID_CTX_RESTORE => {
                 panel.categories.restore_hidden();
                 if !persist_categories(panel) {
@@ -1872,27 +2001,35 @@ unsafe fn delete_category(panel: &mut Drawer, category: usize) {
     render(panel);
 }
 
-/// Open the rename prompt for a category. The drawer is disabled (truly modal) and
+/// Open the category name prompt. The drawer is disabled (truly modal) and
 /// flagged `editing` so it won't dismiss itself while the popup has focus. Only a
 /// weak session identity crosses the popup's nested message loop.
-unsafe fn begin_rename(session: &mut DrawerSession, category: usize) {
+unsafe fn name_category(
+    session: &mut DrawerSession,
+    category: Option<usize>,
+    entry_key: Option<&str>,
+) {
     let hwnd = session.hwnd;
     // Short-lived borrow to read the current name + flag editing — released before the
     // popup's modal loop runs, so no `&mut Drawer` is held across it.
-    let initial = {
+    let (title, initial, material) = {
         let Some(panel) = session.state().filter(|panel| !panel.closing) else {
             return;
         };
-        let Some(category) = panel.categories.categories.get(category) else {
-            return;
+        let (title, initial) = if let Some(index) = category {
+            let Some(existing) = panel.categories.categories.get(index) else {
+                return;
+            };
+            ("重命名分类", existing.name.clone())
+        } else {
+            ("新建分类", String::new())
         };
-        let initial = category.name.clone();
         panel.editing = true;
-        initial
+        (title, initial, panel.material)
     };
     let _ = EnableWindow(hwnd, false);
 
-    let result = crate::drawer_input::prompt(hwnd, "分类名称", &initial);
+    let result = crate::drawer_input::prompt(hwnd, title, &initial, material);
 
     // The nested loop may have destroyed the owner or even reused its HWND.
     if session.state().is_none() {
@@ -1901,12 +2038,19 @@ unsafe fn begin_rename(session: &mut DrawerSession, category: usize) {
     let _ = EnableWindow(hwnd, true);
     let Some(panel) = session.state() else { return };
     panel.editing = false;
-    if let Some(name) = result {
-        if !name.is_empty() {
-            panel.categories.rename(category, &name);
-            let _ = persist_categories(panel);
-            panel.relayout();
+    if let Some(name) = result.filter(|name| !name.is_empty()) {
+        if let Some(index) = category {
+            panel.categories.rename(index, &name);
+        } else {
+            let index = panel.categories.add(&name);
+            if let Some(key) =
+                entry_key.filter(|key| entry_index_for_key(&panel.entries, key).is_some())
+            {
+                panel.categories.move_item(key, Some(index), 0);
+            }
         }
+        let _ = persist_categories(panel);
+        panel.relayout();
     }
     apply_pending_desktop_refresh(hwnd, panel);
     let _ = SetForegroundWindow(hwnd);
@@ -1922,7 +2066,8 @@ unsafe fn dispatch_action(session: &mut DrawerSession, action: DrawerAction) {
     }
     match action {
         DrawerAction::None => {}
-        DrawerAction::Rename(category) => begin_rename(session, category),
+        DrawerAction::Rename(category) => name_category(session, Some(category), None),
+        DrawerAction::CreateCategory(key) => name_category(session, None, key.as_deref()),
         DrawerAction::Launch(target) => {
             desktop_scan::launch(
                 target.path.as_deref(),
@@ -1971,8 +2116,8 @@ unsafe fn on_up(hwnd: HWND, panel: &mut Drawer, x: f32, y: f32) -> DrawerAction 
                 HeaderAction::Delete => delete_category(panel, ci),
                 HeaderAction::Rename => return DrawerAction::Rename(ci),
             }
-        } else if panel.hit_add_button(x, y, motion, elapsed) {
-            return add_category(panel);
+        } else if panel.hit_add_button(x, y, motion) {
+            return DrawerAction::CreateCategory(None);
         }
     }
     apply_pending_desktop_refresh(hwnd, panel);
@@ -1998,13 +2143,15 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
     };
     RegisterClassExW(&wc); // ignore "already registered"
 
-    let dpi = (GetDpiForWindow(dock_hwnd).max(96) as f32) / 96.0;
+    let work = crate::geometry::work_area(anchor_cx, anchor_top);
+    let dpi = (GetDpiForWindow(dock_hwnd).max(96) as f32 / 96.0)
+        .min((work.right - work.left - 16).max(1) as f32 / 180.0)
+        .min((work.bottom - work.top - 16).max(1) as f32 / 200.0);
     let s = |v: f32| v * dpi;
 
     desktop_scan::refresh_async(dock_hwnd, false);
     let categories = categories::load();
     let mut entries = build_entries(&categories);
-    let work = crate::geometry::work_area(anchor_cx, anchor_top);
     let available = (work.right - work.left - (16.0 * dpi) as i32).max(1) as f32;
     let cols = crate::geometry::columns(available, s(LPAD), s(CELL_W), s(GAP_X), COLS);
     let width =
@@ -2035,14 +2182,15 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
     } else {
         0.0
     };
-    let avail_above = (anchor_top as f32 - work_top - margin - s(10.0)).max(s(120.0));
+    let avail_above = (anchor_top as f32 - work_top - margin - s(10.0)).max(s(200.0));
 
     let grid_top = s(HEADER_H);
     let available_height = (work.bottom - work.top - margin as i32 * 2).max(1) as f32;
-    let max_view = (avail_above.min(available_height) - grid_top - s(BPAD)).max(1.0);
-    let viewport_h = content_h.min(max_view);
+    let footer_height = s(BPAD + ADD_H + 7.0);
+    let max_view = (avail_above.min(available_height) - grid_top - footer_height).max(1.0);
+    let viewport_h = content_h.max(s(46.0)).min(max_view);
     let max_scroll = (content_h - viewport_h).max(0.0);
-    let height = (grid_top + viewport_h + s(BPAD)).min(available_height);
+    let height = (grid_top + viewport_h + footer_height).min(available_height);
 
     // Place above the anchor, centered, clamped to the monitor work area.
     let mut x = anchor_cx - (width / 2.0) as i32;
@@ -2082,6 +2230,7 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         width as u32,
         height as u32,
         shared.as_ref().map(|(d3d, d2d)| (d3d, d2d)),
+        false,
     ) {
         Ok(glass) => glass,
         Err(error) => {
@@ -2091,7 +2240,7 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         }
     };
 
-    let (brush, title, section, center, label, glyph) = match resources(glass.dc(), dpi) {
+    let (brush, title, section, count, icons, label, glyph) = match resources(glass.dc(), dpi) {
         Ok(resources) => resources,
         Err(error) => {
             crate::error_log::write("应用抽屉字体初始化失败", &error);
@@ -2118,12 +2267,13 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
     let panel = Box::into_raw(Box::new(Drawer {
         lifetime: Rc::new(()),
         owner: dock_hwnd,
-        material: crate::dock_theme(dock_hwnd).surface(),
+        material: crate::dock_theme(dock_hwnd).panel_card(),
         glass,
         brush,
         title,
         section,
-        center,
+        count,
+        icons,
         label,
         glyph,
         entries,
@@ -2144,6 +2294,7 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         scroll: 0.0,
         max_scroll,
         hovered: -1,
+        add_hovered: false,
         drag: None,
         editing: false,
         menu_open: false,
@@ -2172,13 +2323,13 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
     wake_owner(&*panel);
 }
 
-/// Build the brush + the text formats (drawer title, section header, centred small
-/// glyph for header buttons, cell label, fallback glyph).
+/// Build the brush and text formats for the drawer.
 unsafe fn resources(
     dc: &ID2D1DeviceContext,
     dpi: f32,
 ) -> Result<(
     ID2D1SolidColorBrush,
+    IDWriteTextFormat,
     IDWriteTextFormat,
     IDWriteTextFormat,
     IDWriteTextFormat,
@@ -2200,19 +2351,25 @@ unsafe fn resources(
         )
     };
 
-    let title = make(w!("Microsoft YaHei UI"), 14.0 * dpi)?;
-    title.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-    title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-
-    // Section headers: a touch smaller than the title, left-aligned, vertically centred.
-    let section = make(w!("Microsoft YaHei UI"), 12.0 * dpi)?;
-    section.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-    section.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-
-    // Centred small glyphs (the rename/delete buttons on a category header).
-    let center = make(w!("Segoe UI"), 13.0 * dpi)?;
-    center.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-    center.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+    let title = crate::panel_chrome::text_format(
+        &dwrite,
+        17.0 * dpi,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+    )?;
+    let section = crate::panel_chrome::text_format(
+        &dwrite,
+        12.0 * dpi,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+    )?;
+    let count = crate::panel_chrome::text_format(
+        &dwrite,
+        11.5 * dpi,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_TRAILING,
+    )?;
+    let icons = crate::panel_chrome::icon_format(&dwrite, 13.0 * dpi)?;
 
     let label = make(w!("Microsoft YaHei UI"), 11.5 * dpi)?;
     label.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
@@ -2223,7 +2380,7 @@ unsafe fn resources(
     glyph.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
     glyph.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
 
-    Ok((brush, title, section, center, label, glyph))
+    Ok((brush, title, section, count, icons, label, glyph))
 }
 
 /// Close through the normal animated path, including when its theme changes.
@@ -2566,13 +2723,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 #[cfg(test)]
 mod tests {
     use super::{
+        build_entry_menu, entry_index_for_key, Categories, DrawerSession, Entry, EntryMenuPage,
+        ID_CTX_BACK, ID_CTX_CATEGORIES, ID_CTX_CATEGORY_BASE, ID_CTX_NEW_CATEGORY,
+        ID_CTX_UNCATEGORIZED, VK_ESCAPE, VK_LEFT, VK_RIGHT,
+    };
+    use super::{
         click_away_guard, content_point_from_client, fit_icon, focused_cell_for_key,
         focused_cell_key, ime_owns_key, in_rect, mul, panel_transform, push_query_utf16, rect,
         reopen_closing_with_toggle, risen_rect, take_desktop_refresh_pending, take_reopen_guard,
         transform_point, transition_from, translate, PanelMotion, CLOSE_ANIM_SECS, D2D_SIZE_F,
         MAX_QUERY_CHARS, OPEN_ANIM_SECS, REOPEN_GUARD_MS,
     };
-    use super::{entry_index_for_key, DrawerSession, Entry};
     use std::rc::Rc;
     use windows::Win32::Foundation::HWND;
 
@@ -2684,6 +2845,62 @@ mod tests {
         drop(entries);
         assert_eq!(launch.key, "target");
         assert_eq!(launch.path.as_deref(), Some(r"C:\target.exe"));
+    }
+
+    #[test]
+    fn only_the_category_page_intercepts_escape_and_left() {
+        let actions = EntryMenuPage::Actions;
+        let categories = EntryMenuPage::Categories;
+        assert_eq!(
+            actions.navigation_key(VK_RIGHT.0.into(), true),
+            ID_CTX_CATEGORIES
+        );
+        assert_eq!(actions.navigation_key(VK_RIGHT.0.into(), false), 0);
+        for key in [VK_ESCAPE, VK_LEFT] {
+            assert_eq!(actions.navigation_key(key.0.into(), true), 0);
+            assert_eq!(categories.navigation_key(key.0.into(), false), ID_CTX_BACK);
+        }
+    }
+
+    #[test]
+    fn category_page_checks_the_current_assignment_and_has_a_back_command() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyMenu, GetMenuItemID, GetMenuState, GetSubMenu, MF_BYCOMMAND, MF_CHECKED,
+        };
+
+        let item = Entry {
+            label: "Terminal".into(),
+            key: "terminal".into(),
+            path: None,
+            pidl: None,
+            icon: None,
+            preloaded_icon: None,
+            glyph: "",
+            color: (0.0, 0.0, 0.0),
+        };
+        let mut categories = Categories::default();
+        categories.add("Tools & Work");
+        unsafe {
+            let actions = build_entry_menu(EntryMenuPage::Actions, &item, &categories).unwrap();
+            assert_eq!(GetMenuItemID(actions, 3), ID_CTX_CATEGORIES as u32);
+            assert!(GetSubMenu(actions, 3).0.is_null());
+            DestroyMenu(actions).unwrap();
+            for assignment in [None, Some(0)] {
+                categories.move_item(&item.key, assignment, 0);
+                let menu = build_entry_menu(EntryMenuPage::Categories, &item, &categories).unwrap();
+                assert_eq!(GetMenuItemID(menu, 0), ID_CTX_BACK as u32);
+                assert_eq!(GetMenuItemID(menu, 5), ID_CTX_NEW_CATEGORY as u32);
+                for (id, expected) in [
+                    (ID_CTX_UNCATEGORIZED, None),
+                    (ID_CTX_CATEGORY_BASE, Some(0)),
+                ] {
+                    let state = GetMenuState(menu, id as u32, MF_BYCOMMAND);
+                    assert_ne!(state, u32::MAX);
+                    assert_eq!(state & MF_CHECKED.0 != 0, assignment == expected);
+                }
+                DestroyMenu(menu).unwrap();
+            }
+        }
     }
 
     #[test]

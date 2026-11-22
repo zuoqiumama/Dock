@@ -98,6 +98,21 @@ impl AgentState {
     }
 }
 
+/// Attention is a cross-Agent presentation projection, separate from the full
+/// lifecycle priority: Running work does not outrank an unread completion.
+pub fn attention_rank(state: AgentState) -> Option<u8> {
+    match state {
+        AgentState::Waiting => Some(0),
+        AgentState::Error => Some(1),
+        AgentState::Done => Some(2),
+        AgentState::Running | AgentState::Idle => None,
+    }
+}
+
+pub fn is_attention_state(state: AgentState) -> bool {
+    attention_rank(state).is_some()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParsedEventState {
     State(AgentState),
@@ -151,6 +166,29 @@ pub struct AgentSession {
     pub source: SessionSource,
 }
 
+pub fn compare_attention_sessions(a: &AgentSession, b: &AgentSession) -> std::cmp::Ordering {
+    let bucket = |state| {
+        attention_rank(state).unwrap_or_else(|| match state {
+            AgentState::Running => 3,
+            AgentState::Idle => 4,
+            AgentState::Waiting | AgentState::Error | AgentState::Done => unreachable!(),
+        })
+    };
+    bucket(a.state)
+        .cmp(&bucket(b.state))
+        .then_with(|| b.updated_at.cmp(&a.updated_at))
+        .then_with(|| a.agent.cmp(&b.agent))
+        .then_with(|| a.title.cmp(&b.title))
+        .then_with(|| a.session_id.cmp(&b.session_id))
+}
+
+pub fn next_attention_session(sessions: &[AgentSession]) -> Option<&AgentSession> {
+    sessions
+        .iter()
+        .filter(|session| is_attention_state(session.state))
+        .min_by(|a, b| compare_attention_sessions(a, b))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentEventPayload {
     pub agent: String,
@@ -177,6 +215,50 @@ pub struct SessionDismissal {
     pub agent: String,
     pub session_id: String,
     pub version: SessionVersion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkSessionAction {
+    Acknowledge,
+    DismissDone,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionCommandTarget {
+    pub agent: String,
+    pub session_id: String,
+    pub version: SessionVersion,
+}
+
+/// Build current, visible batch targets from the same summary used by the UI.
+/// Error and Running never silently disappear through a bulk acknowledgment.
+pub fn bulk_session_targets(
+    summary: &AgentDockSummary,
+    action: BulkSessionAction,
+) -> Vec<SessionCommandTarget> {
+    summary
+        .sessions
+        .iter()
+        .filter(|session| {
+            session.source != SessionSource::Window
+                && match action {
+                    BulkSessionAction::Acknowledge => {
+                        matches!(session.state, AgentState::Waiting | AgentState::Done)
+                    }
+                    BulkSessionAction::DismissDone => session.state == AgentState::Done,
+                }
+        })
+        .filter_map(|session| {
+            Some(SessionCommandTarget {
+                agent: session.agent.clone(),
+                session_id: session.session_id.clone(),
+                version: summary
+                    .versions
+                    .get(&(session.agent.clone(), session.session_id.clone()))?
+                    .clone(),
+            })
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1446,19 +1528,30 @@ impl AgentRegistry {
         ids
     }
 
-    /// Merge Track B sessions (files + IPC events) with Track A GUI windows for one Agent.
-    pub fn summarize_agent(
+    pub fn running_track_b_count(&self) -> usize {
+        self.merged_track_b_sessions(None)
+            .into_iter()
+            .filter(|(session, _)| {
+                session.source != SessionSource::Window && session.state == AgentState::Running
+            })
+            .count()
+    }
+
+    #[cfg(test)]
+    fn has_running_track_b_session(&self) -> bool {
+        self.running_track_b_count() > 0
+    }
+
+    fn merged_track_b_sessions(
         &self,
-        agent_id: &str,
-        display_label: &str,
-        windows: &[RunningWindowRef],
-    ) -> AgentDockSummary {
+        agent_filter: Option<&str>,
+    ) -> Vec<(AgentSession, VersionStamp)> {
         let mut merged: Vec<(AgentSession, VersionStamp)> = Vec::new();
         for session in self
             .file_sessions
             .iter()
             .chain(self.event_sessions.iter())
-            .filter(|s| s.agent == agent_id)
+            .filter(|s| agent_filter.is_none_or(|id| s.agent == id))
         {
             let key = (session.agent.clone(), session.session_id.clone());
             let stamp = self.channel_stamp(session);
@@ -1469,10 +1562,9 @@ impl AgentRegistry {
             {
                 continue;
             }
-            if let Some(pos) = merged
-                .iter()
-                .position(|(existing, _)| existing.session_id == session.session_id)
-            {
+            if let Some(pos) = merged.iter().position(|(existing, _)| {
+                existing.agent == session.agent && existing.session_id == session.session_id
+            }) {
                 if !is_older_stamp(&merged[pos].1, &stamp) {
                     merged[pos] = (session.clone(), stamp);
                 }
@@ -1480,6 +1572,17 @@ impl AgentRegistry {
                 merged.push((session.clone(), stamp));
             }
         }
+        merged
+    }
+
+    /// Merge Track B sessions (files + IPC events) with Track A GUI windows for one Agent.
+    pub fn summarize_agent(
+        &self,
+        agent_id: &str,
+        display_label: &str,
+        windows: &[RunningWindowRef],
+    ) -> AgentDockSummary {
+        let mut merged = self.merged_track_b_sessions(Some(agent_id));
 
         // Keep lifecycle storage intact while hiding only stale idle history from
         // summaries, badges and popup actions. A later event can make the same
@@ -1796,6 +1899,17 @@ fn cwd_leaf_name(cwd: &str) -> Option<String> {
         .file_name()
         .and_then(|n| n.to_str())
         .and_then(|s| sanitize_text(s, MAX_TITLE_CHARS))
+}
+
+pub fn project_name(cwd: &str) -> Option<String> {
+    cwd_leaf_name(cwd).or_else(|| {
+        let trimmed = cwd.trim().trim_end_matches(['\\', '/']);
+        if trimmed.is_empty() {
+            sanitize_text(cwd, MAX_TITLE_CHARS)
+        } else {
+            sanitize_text(trimmed, MAX_TITLE_CHARS)
+        }
+    })
 }
 
 pub fn validate_deep_link(raw: &str) -> Option<String> {
@@ -3244,6 +3358,89 @@ mod tests {
             updated_at,
             source: SessionSource::File,
         }
+    }
+
+    #[test]
+    fn next_attention_is_shared_cross_agent_waiting_error_done_order() {
+        let mut waiting = p0_file_session("wait", AgentState::Waiting, 10);
+        waiting.agent = "dsh".into();
+        let error = p0_file_session("error", AgentState::Error, 500);
+        let done = p0_file_session("done", AgentState::Done, 1000);
+        let running = p0_file_session("run", AgentState::Running, 2000);
+        let idle = p0_file_session("idle", AgentState::Idle, 3000);
+        let sessions = vec![done, running, error, idle, waiting];
+
+        let next = next_attention_session(&sessions).unwrap();
+        assert_eq!(
+            (next.agent.as_str(), next.session_id.as_str()),
+            ("dsh", "wait")
+        );
+
+        let mut ordered = sessions.clone();
+        ordered.sort_by(compare_attention_sessions);
+        let states: Vec<AgentState> = ordered.iter().map(|session| session.state).collect();
+        assert_eq!(
+            states,
+            vec![
+                AgentState::Waiting,
+                AgentState::Error,
+                AgentState::Done,
+                AgentState::Running,
+                AgentState::Idle,
+            ]
+        );
+        assert!(next_attention_session(&ordered[2..]).is_some());
+        assert!(next_attention_session(&ordered[3..]).is_none());
+    }
+
+    #[test]
+    fn bulk_targets_only_include_current_visible_eligible_track_b_rows() {
+        let waiting = p0_file_session("wait", AgentState::Waiting, 100);
+        let done = p0_file_session("done", AgentState::Done, 200);
+        let error = p0_file_session("error", AgentState::Error, 300);
+        let running = p0_file_session("run", AgentState::Running, 400);
+        let mut window_done = p0_file_session("window", AgentState::Done, 500);
+        window_done.source = SessionSource::Window;
+        let sessions = vec![waiting, done, error, running, window_done];
+        let versions = sessions
+            .iter()
+            .map(|session| {
+                (
+                    (session.agent.clone(), session.session_id.clone()),
+                    SessionVersion {
+                        instance: Some("test".into()),
+                        seq: session.updated_at,
+                        updated_at: session.updated_at,
+                    },
+                )
+            })
+            .collect();
+        let summary = AgentDockSummary {
+            agent_id: "codex".into(),
+            display_name: "Codex".into(),
+            aggregate_state: AgentState::Waiting,
+            total_sessions: sessions.len(),
+            active_count: 2,
+            waiting_count: 1,
+            error_count: 1,
+            done_count: 2,
+            badge_text: None,
+            sessions,
+            versions,
+        };
+        let acknowledged = bulk_session_targets(&summary, BulkSessionAction::Acknowledge);
+        assert_eq!(
+            acknowledged
+                .iter()
+                .map(|target| target.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["wait", "done"]
+        );
+        assert!(acknowledged.iter().all(|target| target.version.seq > 0));
+
+        let dismissed = bulk_session_targets(&summary, BulkSessionAction::DismissDone);
+        assert_eq!(dismissed.len(), 1);
+        assert_eq!(dismissed[0].session_id, "done");
     }
 
     fn pid_test_entry(generation: usize, proc_start: Option<u64>) -> PidWaitEntry {
@@ -5670,5 +5867,104 @@ mod tests {
             select_agent_click_action(&summary),
             AgentClickAction::JumpSession(1)
         );
+    }
+
+    #[test]
+    fn running_track_b_count_excludes_windows_stale_channels_and_dismissed_sessions() {
+        let mut reg = AgentRegistry::default();
+        // Track A window only never counts as Track B Running.
+        let win_only = [RunningWindowRef {
+            hwnd: 101,
+            title: "Codex".into(),
+        }];
+        let summary = reg.summarize_agent("codex", "Codex", &win_only);
+        assert_eq!(summary.aggregate_state, AgentState::Idle);
+        assert!(!reg.has_running_track_b_session());
+
+        // Stale file Running overridden by newer IPC Done does not count.
+        let file_session = AgentSession {
+            agent: "dsh".into(),
+            session_id: "s1".into(),
+            title: "Task 1".into(),
+            detail: String::new(),
+            cwd: Some(r"C:\work\Dock\".into()),
+            state: AgentState::Running,
+            hwnd: None,
+            pid: Some(42),
+            deep_link: None,
+            updated_at: 10,
+            source: SessionSource::File,
+        };
+        let _ = reg.replace_file_sessions_with_meta(
+            vec![(
+                file_session,
+                EventMeta {
+                    instance: Some("inst-1".into()),
+                    seq: Some(1),
+                },
+            )],
+            None,
+            &[],
+        );
+        assert!(reg.has_running_track_b_session());
+        assert_eq!(reg.running_track_b_count(), 1);
+
+        // Newer event Done overrides file Running -> no longer running.
+        let _ = reg.apply_event_with_meta(
+            AgentEventPayload {
+                agent: "dsh".into(),
+                session_id: "s1".into(),
+                title: None,
+                detail: None,
+                cwd: None,
+                state: ParsedEventState::State(AgentState::Done),
+                hwnd: None,
+                pid: Some(42),
+                deep_link: None,
+                updated_at: Some(11),
+            },
+            EventMeta {
+                instance: Some("inst-1".into()),
+                seq: Some(2),
+            },
+            None,
+            &[],
+        );
+        assert!(!reg.has_running_track_b_session());
+
+        // Another Running session counts until dismissed.
+        let _ = reg.apply_event_with_meta(
+            AgentEventPayload {
+                agent: "codex".into(),
+                session_id: "s2".into(),
+                title: Some("Build".into()),
+                detail: None,
+                cwd: None,
+                state: ParsedEventState::State(AgentState::Running),
+                hwnd: None,
+                pid: Some(99),
+                deep_link: None,
+                updated_at: Some(12),
+            },
+            EventMeta {
+                instance: Some("inst-2".into()),
+                seq: Some(1),
+            },
+            None,
+            &[],
+        );
+        assert_eq!(reg.running_track_b_count(), 1);
+        let (dismissed, _) = reg.dismiss_session("codex", "s2");
+        assert!(dismissed);
+        assert!(!reg.has_running_track_b_session());
+    }
+
+    #[test]
+    fn project_name_handles_trailing_slashes_and_roots() {
+        assert_eq!(project_name(r"C:\work\Dock").as_deref(), Some("Dock"));
+        assert_eq!(project_name(r"C:\work\Dock\").as_deref(), Some("Dock"));
+        assert_eq!(project_name(r"C:/work/my-app/").as_deref(), Some("my-app"));
+        assert_eq!(project_name(r"C:\").as_deref(), Some("C:"));
+        assert_eq!(project_name("   "), None);
     }
 }

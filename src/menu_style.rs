@@ -24,12 +24,23 @@ thread_local! {
 }
 static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(0x4644_0000);
 
+#[derive(Clone, Copy)]
+pub(crate) enum MenuIcon {
+    Open,
+    Pin,
+    Folder,
+    Remove,
+    Back,
+    Add,
+}
+
 #[derive(Clone)]
 struct Entry {
     menu: HMENU,
     label: String,
     kind: MENU_ITEM_TYPE,
     submenu: bool,
+    icon: Option<MenuIcon>,
     theme: ThemePreset,
     font: HFONT,
     scale: f32,
@@ -116,13 +127,32 @@ unsafe fn high_contrast() -> bool {
 
 /// Style supported light presets; system high-contrast menus remain native.
 pub unsafe fn style(menu: HMENU, theme: ThemePreset, owner: HWND) -> MenuStyleGuard {
+    style_with_icons(menu, theme, owner, None)
+}
+
+pub(crate) unsafe fn style_drawer(
+    menu: HMENU,
+    theme: ThemePreset,
+    owner: HWND,
+    icons: fn(u32) -> Option<MenuIcon>,
+) -> MenuStyleGuard {
+    style_with_icons(menu, theme, owner, Some(icons))
+}
+
+unsafe fn style_with_icons(
+    menu: HMENU,
+    theme: ThemePreset,
+    owner: HWND,
+    icons: Option<fn(u32) -> Option<MenuIcon>>,
+) -> MenuStyleGuard {
     let mut guard = MenuStyleGuard::default();
-    if !matches!(theme, ThemePreset::Glass | ThemePreset::Macos) || high_contrast() {
+    if theme == ThemePreset::Contrast || (icons.is_none() && !theme.is_light()) || high_contrast() {
         return guard;
     }
     let scale = GetDpiForWindow(owner).max(96) as f32 / 96.0;
+    let font_size = if icons.is_some() { 14.0 } else { 13.0 };
     guard.font = CreateFontW(
-        -(13.0 * scale).round() as i32,
+        -(font_size * scale).round() as i32,
         0,
         0,
         0,
@@ -141,7 +171,7 @@ pub unsafe fn style(menu: HMENU, theme: ThemePreset, owner: HWND) -> MenuStyleGu
     if guard.font.0.is_null() || guard.background.0.is_null() {
         return guard;
     }
-    collect(menu, theme, scale, &mut guard, &mut HashSet::new());
+    collect(menu, theme, scale, icons, &mut guard, &mut HashSet::new());
     guard
 }
 
@@ -149,6 +179,7 @@ unsafe fn collect(
     menu: HMENU,
     theme: ThemePreset,
     scale: f32,
+    icons: Option<fn(u32) -> Option<MenuIcon>>,
     guard: &mut MenuStyleGuard,
     visited: &mut HashSet<isize>,
 ) {
@@ -170,7 +201,8 @@ unsafe fn collect(
     for position in 0..GetMenuItemCount(menu).max(0) as u32 {
         let mut info = MENUITEMINFOW {
             cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-            fMask: MIIM_FTYPE
+            fMask: MIIM_ID
+                | MIIM_FTYPE
                 | MIIM_DATA
                 | MIIM_STRING
                 | MIIM_SUBMENU
@@ -182,7 +214,7 @@ unsafe fn collect(
             continue;
         }
         if !info.hSubMenu.0.is_null() {
-            collect(info.hSubMenu, theme, scale, guard, visited);
+            collect(info.hSubMenu, theme, scale, icons, guard, visited);
         }
         // Do not take over another owner's drawing or custom bitmap semantics.
         if info.fType.0 & (MFT_OWNERDRAW.0 | MFT_BITMAP.0) != 0
@@ -204,6 +236,7 @@ unsafe fn collect(
             label: String::from_utf16_lossy(&label[..info.cch as usize]),
             kind: info.fType,
             submenu: !info.hSubMenu.0.is_null(),
+            icon: icons.and_then(|icon_for| icon_for(info.wID)),
             theme,
             font: guard.font,
             scale,
@@ -250,9 +283,12 @@ unsafe fn measure(hwnd: HWND, item: &mut MEASUREITEMSTRUCT, entry: &Entry) {
         &mut bounds,
         DT_CALCRECT | DT_SINGLELINE | DT_EXPANDTABS,
     );
-    item.itemWidth = (bounds.right - bounds.left + pixels(entry, 68.0)).max(1) as u32;
+    let minimum = if entry.icon.is_some() { 190.0 } else { 1.0 };
+    item.itemWidth =
+        (bounds.right - bounds.left + pixels(entry, 68.0)).max(pixels(entry, minimum)) as u32;
+    let padding = if entry.icon.is_some() { 12.0 } else { 16.0 };
     item.itemHeight =
-        (bounds.bottom - bounds.top + pixels(entry, 16.0)).max(pixels(entry, 32.0)) as u32;
+        (bounds.bottom - bounds.top + pixels(entry, padding)).max(pixels(entry, 32.0)) as u32;
     SelectObject(dc, previous);
     ReleaseDC(hwnd, dc);
 }
@@ -261,8 +297,26 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, entry: &Entry) {
     let surface = entry.theme.surface();
     let disabled = item.itemState.0 & (ODS_DISABLED.0 | ODS_GRAYED.0) != 0;
     let selected = item.itemState.0 & ODS_SELECTED.0 != 0 && !disabled;
-    let background = if selected {
-        blend(surface.rgb, surface.accent_rgb, surface.selected_alpha)
+    let rounded = entry.icon.is_some();
+    let danger = matches!(entry.icon, Some(MenuIcon::Remove));
+    let danger_rgb = if entry.theme.is_light() {
+        (0.52, 0.25, 0.20)
+    } else {
+        (1.0, 0.66, 0.60)
+    };
+    let disabled_rgb = if rounded {
+        blend(surface.rgb, surface.text_rgb, 0.55)
+    } else {
+        surface.muted_rgb
+    };
+    let selected_rgb = if danger {
+        danger_rgb
+    } else {
+        surface.accent_rgb
+    };
+    let highlight = blend(surface.rgb, selected_rgb, surface.selected_alpha);
+    let background = if selected && !rounded {
+        highlight
     } else {
         surface.rgb
     };
@@ -287,12 +341,34 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, entry: &Entry) {
         return;
     }
     let saved = SaveDC(item.hDC);
+    if selected && rounded {
+        let brush = CreateSolidBrush(color(highlight));
+        if !brush.0.is_null() {
+            let previous_brush = SelectObject(item.hDC, HGDIOBJ(brush.0));
+            let previous_pen = SelectObject(item.hDC, GetStockObject(NULL_PEN));
+            let bounds = item.rcItem;
+            let _ = RoundRect(
+                item.hDC,
+                bounds.left + pixels(entry, 4.0),
+                bounds.top + pixels(entry, 1.0),
+                bounds.right - pixels(entry, 4.0),
+                bounds.bottom - pixels(entry, 1.0),
+                pixels(entry, 10.0),
+                pixels(entry, 10.0),
+            );
+            SelectObject(item.hDC, previous_pen);
+            SelectObject(item.hDC, previous_brush);
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+        }
+    }
     SelectObject(item.hDC, HGDIOBJ(entry.font.0));
     SetBkMode(item.hDC, TRANSPARENT);
     SetTextColor(
         item.hDC,
         color(if disabled {
-            surface.muted_rgb
+            disabled_rgb
+        } else if danger {
+            danger_rgb
         } else {
             surface.text_rgb
         }),
@@ -303,8 +379,18 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, entry: &Entry) {
     }
     let (label, shortcut) = entry.label.split_once('\t').unwrap_or((&entry.label, ""));
     let mut bounds = item.rcItem;
-    bounds.left += pixels(entry, 32.0);
-    bounds.right -= pixels(entry, 26.0);
+    bounds.left += pixels(entry, if rounded { 34.0 } else { 32.0 });
+    bounds.right -= pixels(entry, if rounded { 15.0 } else { 26.0 });
+    if let Some(icon) = entry.icon {
+        let ink = if disabled {
+            disabled_rgb
+        } else if danger {
+            danger_rgb
+        } else {
+            surface.muted_rgb
+        };
+        paint_icon(item, entry, icon, color(ink));
+    }
     let mut label: Vec<u16> = label.encode_utf16().collect();
     DrawTextW(item.hDC, &mut label, &mut bounds, flags | DT_LEFT);
     if !shortcut.is_empty() {
@@ -325,8 +411,14 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, entry: &Entry) {
         .encode_utf16()
         .collect();
         let mut check_bounds = item.rcItem;
-        check_bounds.left += pixels(entry, 4.0);
-        check_bounds.right = item.rcItem.left + pixels(entry, 30.0);
+        if rounded {
+            check_bounds.left = bounds.right - pixels(entry, 16.0);
+            check_bounds.right = bounds.right;
+            SetTextColor(item.hDC, color(surface.text_rgb));
+        } else {
+            check_bounds.left += pixels(entry, 4.0);
+            check_bounds.right = item.rcItem.left + pixels(entry, 30.0);
+        }
         DrawTextW(
             item.hDC,
             &mut check,
@@ -346,6 +438,59 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, entry: &Entry) {
         );
     }
     let _ = RestoreDC(item.hDC, saved);
+}
+
+unsafe fn paint_icon(item: &DRAWITEMSTRUCT, entry: &Entry, icon: MenuIcon, ink: COLORREF) {
+    // Points are in a 16 DIP square. The strokes belong to the native menu row.
+    let strokes: &[&[(f32, f32)]] = match icon {
+        MenuIcon::Open => &[
+            &[(4.0, 12.0), (12.0, 4.0)],
+            &[(5.0, 4.0), (12.0, 4.0), (12.0, 11.0)],
+        ],
+        MenuIcon::Pin => &[
+            &[
+                (5.0, 3.0),
+                (11.0, 3.0),
+                (10.0, 7.0),
+                (12.0, 10.0),
+                (4.0, 10.0),
+                (6.0, 7.0),
+                (5.0, 3.0),
+            ],
+            &[(8.0, 10.0), (8.0, 14.0)],
+        ],
+        MenuIcon::Folder => &[&[
+            (2.0, 13.0),
+            (2.0, 4.0),
+            (7.0, 4.0),
+            (9.0, 6.0),
+            (14.0, 6.0),
+            (14.0, 13.0),
+            (2.0, 13.0),
+        ]],
+        MenuIcon::Remove => &[&[(3.0, 8.0), (13.0, 8.0)]],
+        MenuIcon::Back => &[&[(10.0, 4.0), (6.0, 8.0), (10.0, 12.0)]],
+        MenuIcon::Add => &[&[(3.0, 8.0), (13.0, 8.0)], &[(8.0, 3.0), (8.0, 13.0)]],
+    };
+    let pen = CreatePen(PS_SOLID, pixels(entry, 1.3).max(1), ink);
+    if pen.0.is_null() {
+        return;
+    }
+    let old = SelectObject(item.hDC, HGDIOBJ(pen.0));
+    let x = item.rcItem.left + pixels(entry, 11.0);
+    let y = (item.rcItem.top + item.rcItem.bottom - pixels(entry, 16.0)) / 2;
+    for stroke in strokes {
+        let mut points = [POINT::default(); 8];
+        for (point, &(dx, dy)) in points.iter_mut().zip(stroke.iter()) {
+            *point = POINT {
+                x: x + pixels(entry, dx),
+                y: y + pixels(entry, dy),
+            };
+        }
+        let _ = Polyline(item.hDC, &points[..stroke.len()]);
+    }
+    SelectObject(item.hDC, old);
+    let _ = DeleteObject(HGDIOBJ(pen.0));
 }
 
 fn mnemonic(label: &str) -> Option<char> {

@@ -2,6 +2,7 @@
 //! windows, updates live while open, and forwards clicks back to the Dock.
 
 use core::ffi::c_void;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
@@ -14,12 +15,12 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PtInRect, HBRUSH, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, PtInRect, ScreenToClient, HBRUSH, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -29,13 +30,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TrackPopupMenu, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
     MA_NOACTIVATE, MF_STRING, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
     TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::agent_state::{self, AgentDockSummary, AgentState, SessionSource};
 use crate::geometry;
 use crate::glass::Glass;
+use crate::panel_chrome::text_format as create_trimmed_format;
 use crate::theme::ThemePreset;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -55,16 +57,25 @@ const ROW_GAP: f32 = 5.0;
 const FOOTER_HEIGHT: f32 = 24.0;
 const ANCHOR_GAP: f32 = 10.0;
 const WORK_MARGIN: i32 = 8;
+const MENU_ACTIVATE: usize = 1;
+const MENU_ACKNOWLEDGE: usize = 2;
+const MENU_DISMISS: usize = 3;
+const MENU_OPEN_CWD: usize = 4;
+const MENU_COPY_CWD: usize = 5;
+const MAX_PENDING_ACTIVATIONS: usize = 32;
 
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static POPUP_HWND: AtomicIsize = AtomicIsize::new(0);
-static PENDING_ACTIVATION: Mutex<Option<PopupActivation>> = Mutex::new(None);
+static PENDING_ACTIVATIONS: Mutex<VecDeque<PopupActivation>> = Mutex::new(VecDeque::new());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopupIntent {
     Activate,
+    ActivateAgent,
     Acknowledge,
     Dismiss,
+    OpenCwd,
+    CopyCwd,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,11 +90,43 @@ pub struct PopupActivation {
     pub expected_version: Option<agent_state::SessionVersion>,
 }
 
-pub fn take_activation() -> Option<PopupActivation> {
-    PENDING_ACTIVATION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
+fn should_close_popup_for_intent(intent: PopupIntent) -> bool {
+    matches!(
+        intent,
+        PopupIntent::Activate | PopupIntent::ActivateAgent | PopupIntent::OpenCwd
+    )
+}
+
+fn enqueue_activation_bounded(
+    queue: &mut VecDeque<PopupActivation>,
+    activation: PopupActivation,
+    capacity: usize,
+) -> bool {
+    if queue.iter().any(|existing| {
+        existing.agent_id == activation.agent_id
+            && existing.session_id == activation.session_id
+            && existing.intent == activation.intent
+            && existing.expected_version == activation.expected_version
+    }) {
+        return false;
+    }
+    if queue.len() >= capacity {
+        return false;
+    }
+    queue.push_back(activation);
+    true
+}
+
+fn drain_activations(queue: &mut VecDeque<PopupActivation>) -> Vec<PopupActivation> {
+    queue.drain(..).collect()
+}
+
+pub fn take_activations() -> Vec<PopupActivation> {
+    drain_activations(
+        &mut PENDING_ACTIVATIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -308,34 +351,6 @@ impl TextFormats {
     }
 }
 
-unsafe fn create_trimmed_format(
-    factory: &IDWriteFactory,
-    size: f32,
-    weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
-    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
-) -> windows::core::Result<IDWriteTextFormat> {
-    let fmt = factory.CreateTextFormat(
-        w!("Microsoft YaHei UI"),
-        None,
-        weight,
-        DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL,
-        size,
-        w!(""),
-    )?;
-    fmt.SetTextAlignment(align)?;
-    fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-    fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-    let trimming = DWRITE_TRIMMING {
-        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-        delimiter: 0,
-        delimiterCount: 0,
-    };
-    let sign = factory.CreateEllipsisTrimmingSign(&fmt)?;
-    fmt.SetTrimming(&trimming, &sign)?;
-    Ok(fmt)
-}
-
 struct PopupState {
     owner: HWND,
     glass: Glass,
@@ -457,9 +472,6 @@ pub unsafe fn show(
                 } else {
                     0
                 };
-                state.hovered_row = None;
-                state.hovered_action = None;
-                state.hovered_footer = false;
                 let _ = KillTimer(hwnd, TIMER_LEAVE_CHECK);
                 if size_changed {
                     let _ = state
@@ -475,6 +487,42 @@ pub unsafe fn show(
                     state.layout.height,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok()
+                    && ScreenToClient(hwnd, &mut pt).as_bool()
+                    && pt.x >= 0
+                    && pt.x <= state.layout.width
+                    && pt.y >= 0
+                    && pt.y <= state.layout.height
+                {
+                    let px = pt.x as f32;
+                    let py = pt.y as f32;
+                    state.hovered_row = state.layout.row_at(px, py);
+                    state.hovered_action = session_action_at(
+                        &state.layout,
+                        &state.summary.sessions,
+                        state.scroll_offset,
+                        state.dpi,
+                        px,
+                        py,
+                    );
+                    state.hovered_footer = state.layout.footer_hit(px, py);
+                    if !state.tracking_leave {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        if TrackMouseEvent(&mut tme).is_ok() {
+                            state.tracking_leave = true;
+                        }
+                    }
+                } else {
+                    state.hovered_row = None;
+                    state.hovered_action = None;
+                    state.hovered_footer = false;
+                }
                 paint(state);
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 return;
@@ -509,6 +557,7 @@ pub unsafe fn show(
         layout.width as u32,
         layout.height as u32,
         shared.as_ref().map(|(d3d, d2d)| (d3d, d2d)),
+        true,
     ) {
         Ok(g) => g,
         Err(_) => {
@@ -660,7 +709,10 @@ fn row_action_rect(
             let right = rr - 51.0 * dpi;
             Some((right - 54.0 * dpi, top, right, bottom))
         }
-        PopupIntent::Activate => None,
+        PopupIntent::Activate
+        | PopupIntent::ActivateAgent
+        | PopupIntent::OpenCwd
+        | PopupIntent::CopyCwd => None,
     }
 }
 
@@ -671,11 +723,31 @@ fn point_in_rect(rect: (f32, f32, f32, f32), x: f32, y: f32) -> bool {
 fn session_supports_action(session: &agent_state::AgentSession, intent: PopupIntent) -> bool {
     match intent {
         PopupIntent::Acknowledge => {
-            matches!(session.state, AgentState::Waiting | AgentState::Done)
+            session.source != SessionSource::Window
+                && matches!(session.state, AgentState::Waiting | AgentState::Done)
         }
         PopupIntent::Dismiss => session.source != SessionSource::Window,
-        PopupIntent::Activate => true,
+        PopupIntent::OpenCwd | PopupIntent::CopyCwd => {
+            session.source != SessionSource::Window
+                && session
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|cwd| !cwd.trim().is_empty())
+        }
+        PopupIntent::Activate | PopupIntent::ActivateAgent => true,
     }
+}
+
+fn context_intent(session: &agent_state::AgentSession, command: usize) -> Option<PopupIntent> {
+    let intent = match command {
+        MENU_ACTIVATE => PopupIntent::Activate,
+        MENU_ACKNOWLEDGE => PopupIntent::Acknowledge,
+        MENU_DISMISS => PopupIntent::Dismiss,
+        MENU_OPEN_CWD => PopupIntent::OpenCwd,
+        MENU_COPY_CWD => PopupIntent::CopyCwd,
+        _ => return None,
+    };
+    session_supports_action(session, intent).then_some(intent)
 }
 
 fn session_action_at(
@@ -744,11 +816,18 @@ fn activation_for_session(
 }
 
 unsafe fn post_activation(owner: HWND, activation: PopupActivation) {
-    *PENDING_ACTIVATION.lock().unwrap_or_else(|e| e.into_inner()) = Some(activation);
-    // Every command closes the card before returning to the owner's message loop.
-    // This preserves the single-inflight-slot invariant even for rapid clicks.
-    hide();
-    if !owner.is_invalid() {
+    let close_card = should_close_popup_for_intent(activation.intent);
+    let enqueued = enqueue_activation_bounded(
+        &mut PENDING_ACTIVATIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+        activation,
+        MAX_PENDING_ACTIVATIONS,
+    );
+    if close_card {
+        hide();
+    }
+    if enqueued && !owner.is_invalid() {
         let _ = PostMessageW(owner, WM_AGENT_POPUP_ACTIVATED, WPARAM(0), LPARAM(0));
     }
 }
@@ -785,6 +864,10 @@ pub unsafe fn hide() {
 }
 
 pub unsafe fn shutdown() {
+    PENDING_ACTIVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     let raw = POPUP_HWND.swap(0, Ordering::Relaxed);
     if raw == 0 {
         return;
@@ -827,6 +910,43 @@ fn header_status_badge(summary: &AgentDockSummary) -> (String, AgentState) {
         (label, AgentState::Idle)
     } else {
         ("空闲".to_string(), AgentState::Idle)
+    }
+}
+
+fn format_session_subtitle(session: &agent_state::AgentSession) -> String {
+    let is_window_only = session.source == SessionSource::Window && session.updated_at == 0;
+    let project = session.cwd.as_deref().and_then(agent_state::project_name);
+    let detail = session.detail.trim();
+    if let Some(project) = project {
+        let prefix = format!("[{project}]");
+        if !detail.is_empty() {
+            if detail.starts_with(&prefix) {
+                detail.to_string()
+            } else {
+                format!("{prefix} {detail}")
+            }
+        } else if let Some(cwd) = session
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if cwd == project {
+                prefix
+            } else {
+                format!("{prefix} {cwd}")
+            }
+        } else {
+            prefix
+        }
+    } else if !detail.is_empty() {
+        detail.to_string()
+    } else if is_window_only {
+        "未接入任务事件 · 点击聚焦窗口".to_string()
+    } else if session.hwnd.is_some() {
+        "点击跳转到对应窗口".to_string()
+    } else {
+        "点击激活会话".to_string()
     }
 }
 
@@ -1124,17 +1244,7 @@ unsafe fn paint(state: &PopupState) {
             );
 
             // Second-line detail / fallback cue
-            let detail_str = if !session.detail.is_empty() {
-                session.detail.as_str()
-            } else if let Some(cwd) = session.cwd.as_deref() {
-                cwd
-            } else if is_window_only {
-                "未接入任务事件 · 点击聚焦窗口"
-            } else if session.hwnd.is_some() {
-                "点击跳转到对应窗口"
-            } else {
-                "点击激活会话"
-            };
+            let detail_str = format_session_subtitle(session);
             brush.SetColor(&rgba(
                 surface.muted_rgb.0,
                 surface.muted_rgb.1,
@@ -1365,6 +1475,79 @@ unsafe fn open_all_sessions_menu(
     }
 }
 
+unsafe fn open_session_context_menu(
+    popup: HWND,
+    owner: HWND,
+    theme: ThemePreset,
+    agent_id: &str,
+    launch_path: Option<&str>,
+    session: &agent_state::AgentSession,
+    expected_version: Option<agent_state::SessionVersion>,
+) {
+    let ptr = GetWindowLongPtrW(popup, GWLP_USERDATA) as *mut PopupState;
+    if !ptr.is_null() {
+        (*ptr).in_menu = true;
+    }
+    let _ = KillTimer(popup, TIMER_LEAVE_CHECK);
+    let Ok(menu) = CreatePopupMenu() else {
+        if IsWindow(popup).as_bool() {
+            let ptr = GetWindowLongPtrW(popup, GWLP_USERDATA) as *mut PopupState;
+            if !ptr.is_null() {
+                (*ptr).in_menu = false;
+            }
+        }
+        return;
+    };
+    let commands = [
+        (MENU_ACTIVATE, "跳转到会话", PopupIntent::Activate),
+        (MENU_ACKNOWLEDGE, "知道了", PopupIntent::Acknowledge),
+        (MENU_OPEN_CWD, "打开工作目录", PopupIntent::OpenCwd),
+        (MENU_COPY_CWD, "复制工作目录", PopupIntent::CopyCwd),
+        (MENU_DISMISS, "清除会话", PopupIntent::Dismiss),
+    ];
+    for (id, label, intent) in commands {
+        if !session_supports_action(session, intent) {
+            continue;
+        }
+        let mut wide: Vec<u16> = label.encode_utf16().collect();
+        wide.push(0);
+        let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(wide.as_ptr()));
+    }
+    let mut cursor = POINT::default();
+    let _ = GetCursorPos(&mut cursor);
+    let menu_owner = if !owner.is_invalid() { owner } else { popup };
+    let _ = SetForegroundWindow(menu_owner);
+    let guard = crate::menu_style::style(menu, theme, menu_owner);
+    let selected = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY,
+        cursor.x,
+        cursor.y,
+        0,
+        menu_owner,
+        None,
+    )
+    .0 as usize;
+    drop(guard);
+    let _ = DestroyMenu(menu);
+    if IsWindow(popup).as_bool() {
+        let ptr = GetWindowLongPtrW(popup, GWLP_USERDATA) as *mut PopupState;
+        if !ptr.is_null() {
+            (*ptr).in_menu = false;
+        }
+    }
+    if let Some(intent) = context_intent(session, selected) {
+        let mut activation = activation_for_session(agent_id, launch_path, Some(session));
+        activation.intent = intent;
+        activation.expected_version = expected_version;
+        post_activation(owner, activation);
+    } else if !cursor_in_popup_or_dock(popup, owner) {
+        hide();
+    } else if IsWindow(popup).as_bool() && IsWindowVisible(popup).as_bool() {
+        let _ = SetTimer(popup, TIMER_LEAVE_CHECK, LEAVE_GRACE_MS, None);
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -1469,6 +1652,54 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         state.scroll_offset = next;
                         paint(state);
                     }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupState;
+            if !ptr.is_null() {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let context = {
+                    let state = &*ptr;
+                    state
+                        .layout
+                        .row_at(x, y)
+                        .and_then(|row| {
+                            resolve_row_session_index(
+                                state.summary.sessions.len(),
+                                state.layout.visible_rows,
+                                state.scroll_offset,
+                                row,
+                            )
+                        })
+                        .and_then(|idx| state.summary.sessions.get(idx))
+                        .map(|session| {
+                            (
+                                state.owner,
+                                state.summary.agent_id.clone(),
+                                state.launch_path.clone(),
+                                state.theme,
+                                session.clone(),
+                                state
+                                    .summary
+                                    .versions
+                                    .get(&(session.agent.clone(), session.session_id.clone()))
+                                    .cloned(),
+                            )
+                        })
+                };
+                if let Some((owner, agent_id, launch_path, theme, session, version)) = context {
+                    open_session_context_menu(
+                        hwnd,
+                        owner,
+                        theme,
+                        &agent_id,
+                        launch_path.as_deref(),
+                        &session,
+                        version,
+                    );
                 }
             }
             LRESULT(0)
@@ -1740,6 +1971,43 @@ mod tests {
     }
 
     #[test]
+    fn session_context_menu_exposes_only_supported_actions() {
+        let mut session = action_test_session("task", AgentState::Waiting, SessionSource::File);
+        assert_eq!(
+            context_intent(&session, MENU_ACTIVATE),
+            Some(PopupIntent::Activate)
+        );
+        assert_eq!(
+            context_intent(&session, MENU_ACKNOWLEDGE),
+            Some(PopupIntent::Acknowledge)
+        );
+        assert_eq!(
+            context_intent(&session, MENU_DISMISS),
+            Some(PopupIntent::Dismiss)
+        );
+        assert_eq!(context_intent(&session, MENU_OPEN_CWD), None);
+        assert_eq!(context_intent(&session, MENU_COPY_CWD), None);
+        session.cwd = Some(r"C:\work\Dock".into());
+        assert_eq!(
+            context_intent(&session, MENU_OPEN_CWD),
+            Some(PopupIntent::OpenCwd)
+        );
+        assert_eq!(
+            context_intent(&session, MENU_COPY_CWD),
+            Some(PopupIntent::CopyCwd)
+        );
+
+        session.source = SessionSource::Window;
+        assert_eq!(
+            context_intent(&session, MENU_ACTIVATE),
+            Some(PopupIntent::Activate)
+        );
+        for command in [MENU_ACKNOWLEDGE, MENU_DISMISS, MENU_OPEN_CWD, MENU_COPY_CWD] {
+            assert_eq!(context_intent(&session, command), None);
+        }
+    }
+
+    #[test]
     fn hover_leave_clears_row_action_and_footer_without_short_circuit() {
         let mut row = Some(2);
         let mut action = Some((2, PopupIntent::Acknowledge));
@@ -1749,5 +2017,90 @@ mod tests {
         assert_eq!(action, None);
         assert!(!footer);
         assert!(!take_hover_flags(&mut row, &mut action, &mut footer));
+    }
+
+    #[test]
+    fn subtitle_prefixes_project_name_whenever_cwd_is_present() {
+        let mut s = action_test_session("s1", AgentState::Running, SessionSource::File);
+        assert_eq!(format_session_subtitle(&s), "点击激活会话");
+
+        s.hwnd = Some(12);
+        assert_eq!(format_session_subtitle(&s), "点击跳转到对应窗口");
+
+        s.detail = "Editing src/main.rs".into();
+        assert_eq!(format_session_subtitle(&s), "Editing src/main.rs");
+
+        s.cwd = Some(r"C:\work\Dock\".into());
+        assert_eq!(format_session_subtitle(&s), "[Dock] Editing src/main.rs");
+
+        s.detail.clear();
+        assert_eq!(format_session_subtitle(&s), r"[Dock] C:\work\Dock\");
+
+        s.detail = "[Dock] Waiting approval".into();
+        assert_eq!(format_session_subtitle(&s), "[Dock] Waiting approval");
+
+        let win = action_test_session("hwnd:1", AgentState::Idle, SessionSource::Window);
+        let mut win_only = win;
+        win_only.updated_at = 0;
+        assert_eq!(
+            format_session_subtitle(&win_only),
+            "未接入任务事件 · 点击聚焦窗口"
+        );
+    }
+
+    #[test]
+    fn in_place_actions_stay_open_in_bounded_fifo_queue_and_jumps_close() {
+        assert!(!should_close_popup_for_intent(PopupIntent::Acknowledge));
+        assert!(!should_close_popup_for_intent(PopupIntent::Dismiss));
+        assert!(!should_close_popup_for_intent(PopupIntent::CopyCwd));
+        assert!(should_close_popup_for_intent(PopupIntent::Activate));
+        assert!(should_close_popup_for_intent(PopupIntent::ActivateAgent));
+        assert!(should_close_popup_for_intent(PopupIntent::OpenCwd));
+
+        let mut queue = VecDeque::new();
+        let make = |sid: &str, intent: PopupIntent, seq: u64| PopupActivation {
+            agent_id: "dsh".into(),
+            session_id: Some(sid.into()),
+            hwnd: None,
+            pid: None,
+            deep_link: None,
+            launch_path: None,
+            intent,
+            expected_version: Some(agent_state::SessionVersion {
+                instance: Some("inst".into()),
+                seq,
+                updated_at: 100,
+            }),
+        };
+
+        assert!(enqueue_activation_bounded(
+            &mut queue,
+            make("s1", PopupIntent::Acknowledge, 1),
+            2
+        ));
+        // Duplicate click on the exact same version is coalesced.
+        assert!(!enqueue_activation_bounded(
+            &mut queue,
+            make("s1", PopupIntent::Acknowledge, 1),
+            2
+        ));
+        // Different action on the same session or another session is queued in FIFO order.
+        assert!(enqueue_activation_bounded(
+            &mut queue,
+            make("s1", PopupIntent::Dismiss, 1),
+            2
+        ));
+        // Bounded capacity stops runaway queue growth.
+        assert!(!enqueue_activation_bounded(
+            &mut queue,
+            make("s2", PopupIntent::Dismiss, 2),
+            2
+        ));
+
+        let drained = drain_activations(&mut queue);
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].intent, PopupIntent::Acknowledge);
+        assert_eq!(drained[1].intent, PopupIntent::Dismiss);
+        assert!(queue.is_empty());
     }
 }

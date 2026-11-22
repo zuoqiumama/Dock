@@ -11,10 +11,10 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
     DrawTextW, Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, InvalidateRect,
-    LineTo, MonitorFromPoint, MoveToEx, PtInRect, RoundRect, SelectObject, SetBkMode, SetTextColor,
-    SetWindowRgn, UpdateWindow, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-    HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_BRUSH, NULL_PEN,
-    PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    LineTo, MonitorFromPoint, MoveToEx, PtInRect, RoundRect, ScreenToClient, SelectObject,
+    SetBkMode, SetTextColor, SetWindowRgn, UpdateWindow, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    NULL_BRUSH, NULL_PEN, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
@@ -73,6 +73,7 @@ struct PreviewState {
     hovered: Option<usize>,
     hovered_close: Option<usize>, // index whose close button the cursor is over
     tracking: bool,
+    base_dpi: f32,
     dpi: f32,
     anchor_x: i32, // dock-icon center the preview is anchored above (for in-place rebuild)
     anchor_y: i32,
@@ -241,6 +242,52 @@ unsafe fn state(hwnd: HWND) -> Option<&'static mut PreviewState> {
     (!ptr.is_null()).then(|| &mut *ptr)
 }
 
+pub unsafe fn active_key() -> Option<String> {
+    let raw = PREVIEW_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+        return None;
+    }
+    state(hwnd).map(|s| s.key.clone())
+}
+
+pub unsafe fn refresh_if_open(
+    group_key: &str,
+    windows: &[RunningWindowRef],
+    anchor_x: i32,
+    anchor_y: i32,
+) -> bool {
+    let raw = PREVIEW_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    if !IsWindow(hwnd).as_bool() {
+        return false;
+    }
+    let Some(state) = state(hwnd) else {
+        return false;
+    };
+    if state.key != group_key {
+        return false;
+    }
+    state.anchor_x = anchor_x;
+    state.anchor_y = anchor_y;
+    if same_windows(&state.windows, windows) {
+        if state.windows != windows {
+            state.windows = windows.to_vec();
+            let _ = InvalidateRect(hwnd, None, BOOL(0));
+        }
+        return true;
+    }
+    state.windows = windows.to_vec();
+    rebuild_in_place(hwnd, state);
+    true
+}
+
 pub unsafe fn update_titles(group_key: &str, windows: &[RunningWindowRef]) -> bool {
     let raw = PREVIEW_HWND.load(Ordering::Relaxed);
     if raw == 0 {
@@ -384,7 +431,8 @@ pub unsafe fn show(
     };
     // Cap the live thumbnails; the full window set is still kept in state so the rest slide
     // into view as visible ones are closed.
-    let (layout, dpi) = layout_for_monitor(windows.len(), anchor_x, anchor_y, dpi);
+    let base_dpi = dpi;
+    let (layout, dpi) = layout_for_monitor(windows.len(), anchor_x, anchor_y, base_dpi);
     let (x, y) = preview_origin(anchor_x, anchor_y, &layout);
     let Ok(hwnd) = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -445,6 +493,7 @@ pub unsafe fn show(
         hovered: None,
         hovered_close: None,
         tracking: false,
+        base_dpi,
         dpi,
         anchor_x,
         anchor_y,
@@ -776,18 +825,28 @@ unsafe fn cleanup(hwnd: HWND) {
     }
 }
 
-/// Close-button handler: drop window `index` from the live preview, re-laying out the
-/// remaining cards in place — or hiding the preview if that was the last one. The dock
-/// rebuilds too once the window actually closes; this just gives instant feedback.
-unsafe fn remove_window(hwnd: HWND, state: &mut PreviewState, index: usize) {
-    for thumbnail in state.thumbnails.drain(..) {
-        let _ = DwmUnregisterThumbnail(thumbnail);
+/// Close-button and middle-click handler: drop window `index` from the live preview,
+/// re-laying out the remaining cards in place — or hiding the preview if that was the
+/// last one. The dock refreshes in place once the window actually closes; this gives
+/// instant feedback.
+unsafe fn close_card_at(hwnd: HWND, state: &mut PreviewState, index: usize) {
+    if let Some(target) = state.windows.get(index).map(|window| window.hwnd) {
+        windows_list::close_window(target);
     }
     if index < state.windows.len() {
         state.windows.remove(index);
     }
+    rebuild_in_place(hwnd, state);
+}
+
+unsafe fn rebuild_in_place(hwnd: HWND, state: &mut PreviewState) {
+    for thumbnail in state.thumbnails.drain(..) {
+        let _ = DwmUnregisterThumbnail(thumbnail);
+    }
     if state.windows.is_empty() {
+        let owner = state.owner;
         hide(); // destroys the window; `state` is freed in WM_DESTROY — don't touch it after
+        notify_owner_closed(owner);
         return;
     }
     // A hidden overflow window (if any) promotes into the freed cell.
@@ -795,7 +854,7 @@ unsafe fn remove_window(hwnd: HWND, state: &mut PreviewState, index: usize) {
         state.windows.len(),
         state.anchor_x,
         state.anchor_y,
-        state.dpi,
+        state.base_dpi,
     );
     state.dpi = dpi;
     let (x, y) = preview_origin(state.anchor_x, state.anchor_y, &layout);
@@ -810,8 +869,23 @@ unsafe fn remove_window(hwnd: HWND, state: &mut PreviewState, index: usize) {
     );
     state.layout = layout;
     apply_window_shape(hwnd, &state.layout, state.material, state.dpi);
-    state.hovered = None;
-    state.hovered_close = None;
+    let mut pt = POINT::default();
+    let (hovered, hovered_close) = if GetCursorPos(&mut pt).is_ok()
+        && ScreenToClient(hwnd, &mut pt).as_bool()
+        && pt.x >= 0
+        && pt.x <= state.layout.width
+        && pt.y >= 0
+        && pt.y <= state.layout.height
+    {
+        (
+            hit_test(state, pt.x, pt.y),
+            close_hit_test(state, pt.x, pt.y),
+        )
+    } else {
+        (None, None)
+    };
+    state.hovered = hovered;
+    state.hovered_close = hovered_close;
     register_thumbnails(hwnd, state);
     let _ = InvalidateRect(hwnd, None, BOOL(1));
 }
@@ -899,11 +973,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     // A click on a card's red × closes just that window and keeps the
                     // preview open for the rest (the whole row never closes at once).
                     if let Some(index) = close_hit_test(state, x, y) {
-                        let target = state.windows.get(index).map(|window| window.hwnd);
-                        if let Some(target) = target {
-                            windows_list::close_window(target);
-                        }
-                        remove_window(hwnd, state, index);
+                        close_card_at(hwnd, state, index);
                         return LRESULT(0); // `state` may now be freed — stop here
                     }
                     if let Some(index) = hit_test(state, x, y) {
@@ -914,6 +984,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     notify_owner_closed(state.owner);
                 }
                 hide();
+                LRESULT(0)
+            }
+            WM_MBUTTONUP => {
+                if let Some(state) = state(hwnd) {
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    if let Some(index) = (0..state.layout.items.len())
+                        .find(|&index| in_rect(&card_rect(&state.layout, index, state.dpi), x, y))
+                    {
+                        close_card_at(hwnd, state, index);
+                        return LRESULT(0); // `state` may now be freed — stop here
+                    }
+                }
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -971,5 +1054,20 @@ mod tests {
             preview_visual(false, true, false, false),
             PreviewVisual::IconFallback
         );
+    }
+
+    #[test]
+    fn card_rect_covers_header_and_thumbnail_for_middle_click_close() {
+        let layout = preview_layout(2, 0, 1.5);
+        let c0 = card_rect(&layout, 0, 1.5);
+        let c1 = card_rect(&layout, 1, 1.5);
+        // Header strip top is included in card_rect, not only the thumbnail body.
+        assert!(c0.top < layout.items[0].top);
+        assert!(in_rect(
+            &c1,
+            (c1.left + c1.right) / 2,
+            (c1.top + c1.bottom) / 2
+        ));
+        assert!(!in_rect(&c0, (c1.left + c1.right) / 2, c1.top + 2));
     }
 }
