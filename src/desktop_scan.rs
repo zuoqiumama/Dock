@@ -26,19 +26,39 @@ use crate::content::{classify_path, ContentKind};
 
 const CACHE_TTL_SECS: u64 = 300;
 
-#[derive(Clone)]
+#[derive(PartialEq, Eq)]
 struct SnapshotEntry {
     label: String,
     key: String,
     path: Option<String>,
     kind: ContentKind,
+    launch_key: Option<String>,
+}
+#[derive(Default, PartialEq, Eq)]
+struct ScanContents {
+    entries: Vec<SnapshotEntry>,
+    pins: Option<crate::config::Config>,
+    pinned_targets: Vec<(String, String)>,
 }
 #[derive(Default)]
 struct Snapshot {
-    entries: Vec<SnapshotEntry>,
+    contents: Option<ScanContents>,
     active: bool,
+    notification_pending: bool,
     generation: u64,
     updated: Option<std::time::Instant>,
+}
+
+impl Snapshot {
+    // A ready message rebuilds the Dock's window groups as well as the open drawer.
+    // A shortcut can be retargeted while its desktop label and path remain identical.
+    fn publish(&mut self, contents: ScanContents, force: bool) -> bool {
+        if !force && self.contents.as_ref() == Some(&contents) {
+            return false;
+        }
+        self.contents = Some(contents);
+        true
+    }
 }
 static SNAPSHOT: OnceLock<Mutex<Snapshot>> = OnceLock::new();
 pub const WM_DESKTOP_READY: u32 = 0x8037;
@@ -49,7 +69,11 @@ pub fn snapshot() -> Vec<DesktopEntry> {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if state.entries.is_empty() {
+    let entries = state
+        .contents
+        .as_ref()
+        .map_or(&[][..], |c| c.entries.as_slice());
+    if entries.is_empty() {
         return [
             ("knownfolder:computer", "此电脑"),
             ("knownfolder:recycle-bin", "回收站"),
@@ -65,8 +89,7 @@ pub fn snapshot() -> Vec<DesktopEntry> {
         })
         .collect();
     }
-    state
-        .entries
+    entries
         .iter()
         .map(|e| DesktopEntry {
             label: e.label.clone(),
@@ -80,7 +103,7 @@ pub fn snapshot() -> Vec<DesktopEntry> {
 
 pub fn refresh_async(owner: windows::Win32::Foundation::HWND, force: bool) {
     let shared = SNAPSHOT.get_or_init(Default::default);
-    {
+    let mut generation = {
         let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
         if force {
             state.generation = state.generation.wrapping_add(1);
@@ -89,60 +112,71 @@ pub fn refresh_async(owner: windows::Win32::Foundation::HWND, force: bool) {
             return;
         }
         state.active = true;
-    }
+        state.generation
+    };
     let owner = owner.0 as isize;
     std::thread::spawn(move || unsafe {
         use windows::Win32::System::Com::{
             CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
         };
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        if force {
-            invalidate_cache();
-        }
+        let mut forced = force;
         loop {
-            let generation = shared.lock().unwrap_or_else(|e| e.into_inner()).generation;
+            if forced {
+                invalidate_cache();
+            }
             let result = std::panic::catch_unwind(|| {
-                if let Ok(Some(config)) = crate::config::load() {
-                    for item in config.items {
-                        if let Some(path) = crate::apps::resolve_launch_path(&item) {
-                            crate::app_identity::resolve_launch_key(&path);
-                        }
-                    }
-                }
-                scan_programs_cached()
+                let pins = crate::config::load().ok().flatten();
+                let pinned_targets = pins
+                    .iter()
+                    .flat_map(|config| &config.items)
+                    .filter_map(crate::apps::resolve_launch_path)
+                    .map(|path| {
+                        let key = crate::app_identity::resolve_launch_key(&path);
+                        (path, key)
+                    })
+                    .collect();
+                let entries = scan_programs_cached()
                     .into_iter()
                     .map(|e| {
-                        if let Some(path) = &e.path {
-                            crate::app_identity::resolve_launch_key(path);
-                        }
+                        let launch_key = e
+                            .path
+                            .as_deref()
+                            .map(|path| crate::app_identity::resolve_launch_key(path));
                         let key = canonical_virtual_key(&e.key).unwrap_or(&e.key).to_string();
                         SnapshotEntry {
                             label: e.label,
                             key,
                             path: e.path,
                             kind: e.kind,
+                            launch_key,
                         }
                     })
-                    .collect::<Vec<_>>()
+                    .collect();
+                ScanContents {
+                    entries,
+                    pins,
+                    pinned_targets,
+                }
             });
             let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
             if state.generation != generation {
-                drop(state);
-                invalidate_cache();
+                generation = state.generation;
+                forced = true;
                 continue;
             }
-            if let Ok(entries) = result {
-                state.entries = entries;
-            }
+            let changed = result.is_ok_and(|contents| state.publish(contents, forced));
             state.updated = Some(std::time::Instant::now());
             state.active = false;
-            drop(state);
-            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                HWND(owner as *mut c_void),
-                WM_DESKTOP_READY,
-                WPARAM(0),
-                LPARAM(0),
-            );
+            if changed || state.notification_pending {
+                state.notification_pending = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    HWND(owner as *mut c_void),
+                    WM_DESKTOP_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+                .is_err();
+            }
             break;
         }
         if initialized {
@@ -638,6 +672,45 @@ fn known_virtual_shell_uri(key: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn unchanged_scan_skips_ui_rebuild_but_real_changes_and_explicit_refresh_notify() {
+        fn contents(label: &str, target: &str) -> ScanContents {
+            ScanContents {
+                entries: vec![SnapshotEntry {
+                    label: label.into(),
+                    key: "editor.lnk".into(),
+                    path: Some("editor.lnk".into()),
+                    kind: ContentKind::Shortcut,
+                    launch_key: Some(target.into()),
+                }],
+                ..Default::default()
+            }
+        }
+
+        let mut snapshot = Snapshot::default();
+        assert!(snapshot.publish(contents("Editor", "a.exe"), false));
+        assert!(!snapshot.publish(contents("Editor", "a.exe"), false));
+        assert!(snapshot.publish(contents("Editor", "b.exe"), false));
+        assert!(snapshot.publish(contents("Renamed", "b.exe"), false));
+        let mut changed_pin = contents("Renamed", "b.exe");
+        changed_pin
+            .pinned_targets
+            .push(("app.lnk".into(), "other.exe".into()));
+        assert!(snapshot.publish(changed_pin, false));
+        let mut edited_label = contents("Renamed", "b.exe");
+        edited_label.pins = Some(crate::config::Config {
+            items: vec![crate::config::ItemSpec {
+                label: Some("New pinned label".into()),
+                ..Default::default()
+            }],
+        });
+        assert!(snapshot.publish(contents("Renamed", "b.exe"), false));
+        assert!(snapshot.publish(edited_label, false));
+        assert!(snapshot.publish(ScanContents::default(), false));
+        assert!(!snapshot.publish(ScanContents::default(), false));
+        assert!(snapshot.publish(ScanContents::default(), true));
+    }
 
     #[test]
     fn scan_cache_is_reused_only_when_fresh_and_signature_matches() {

@@ -14,7 +14,7 @@ use windows::Win32::System::Registry::{
 use crate::atomic;
 use crate::dock::DockItem;
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct ItemSpec {
     pub label: Option<String>,
     pub path: Option<String>,  // file, folder, shortcut, or application path
@@ -25,6 +25,7 @@ pub struct ItemSpec {
     pub agent: Option<String>, // optional bound agent id, e.g. "antigravity" | "codex" | "dsh"
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Config {
     pub items: Vec<ItemSpec>,
 }

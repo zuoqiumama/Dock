@@ -27,7 +27,11 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
+};
 use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::WaitForSingleObject;
@@ -233,7 +237,7 @@ unsafe fn to_premultiplied(
 }
 
 /// A minimal top-down 32bpp `BI_RGB` BMP: 14-byte file header + 40-byte info
-/// header + one row of BGRA pixels per line. Read back by `read_bmp`.
+/// header + one row of BGRA pixels per line. Read back by `parse_bmp`.
 fn write_bmp(path: &Path, width: u32, height: u32, pixels: &[u8]) {
     let Ok(mut file) = fs::File::create(path) else {
         return;
@@ -260,11 +264,9 @@ fn write_bmp(path: &Path, width: u32, height: u32, pixels: &[u8]) {
     }
 }
 
-/// Parse a `write_bmp`-produced BMP back into `(width, height, BGRA pixels)`.
-/// Pure Rust �?no WIC codec involved, so it works even where codecs are missing.
-fn read_bmp(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
-    let data = fs::read(path).ok()?;
-    if data.len() < 54 || &data[0..2] != b"BM" {
+/// Borrow the top-down, premultiplied BGRA pixels written by `write_bmp`.
+fn parse_bmp(data: &[u8]) -> Option<(D2D_SIZE_U, u32, &[u8])> {
+    if data.len() < 54 || &data[0..2] != b"BM" || data[10..14] != 54u32.to_le_bytes() {
         return None;
     }
     let header = &data[14..54];
@@ -273,16 +275,18 @@ fn read_bmp(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
     let planes = u16::from_le_bytes(header[12..14].try_into().ok()?);
     let bpp = u16::from_le_bytes(header[14..16].try_into().ok()?);
     let compression = u32::from_le_bytes(header[16..20].try_into().ok()?);
-    if planes != 1 || bpp != 32 || compression != 0 || width <= 0 || height == 0 {
+    if planes != 1 || bpp != 32 || compression != 0 || width <= 0 || height >= 0 {
         return None;
     }
+    let width = width as u32;
     let height = height.unsigned_abs();
-    let stride = width as u32 * 4;
-    let needed = (stride as usize) * (height as usize);
-    if data.len() < 54 + needed {
-        return None;
-    }
-    Some((width as u32, height, data[54..54 + needed].to_vec()))
+    let stride = width.checked_mul(4)?;
+    let needed = (stride as usize).checked_mul(height as usize)?;
+    Some((
+        D2D_SIZE_U { width, height },
+        stride,
+        data[54..].get(..needed)?,
+    ))
 }
 
 /// Turn an extracted BMP into a D2D bitmap for the drawer to draw. The helper
@@ -291,19 +295,19 @@ fn read_bmp(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
 /// None for anything unreadable — the tile falls back to its glyph without
 /// touching the shell.
 pub unsafe fn load_icon_bitmap(dc: &ID2D1DeviceContext, path: &Path) -> Option<ID2D1Bitmap1> {
-    let (width, height, pixels) = read_bmp(path)?;
-    let wic: IWICImagingFactory =
-        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-    let src = wic
-        .CreateBitmapFromMemory(
-            width,
-            height,
-            &GUID_WICPixelFormat32bppPBGRA,
-            width * 4,
-            &pixels,
-        )
-        .ok()?;
-    dc.CreateBitmapFromWicBitmap(&src, None).ok()
+    let data = fs::read(path).ok()?;
+    let (size, stride, pixels) = parse_bmp(&data)?;
+    let properties = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        ..Default::default()
+    };
+    dc.CreateBitmap(size, Some(pixels.as_ptr().cast()), stride, &properties)
+        .ok()
 }
 
 /// Dock side: run one extraction batch for `jobs` (`(entry key, path)` pairs) in a
@@ -543,9 +547,11 @@ mod tests {
             pixels.extend_from_slice(&[10, 20, 30, 255]);
         }
         write_bmp(&path, 8, 8, &pixels);
-        let (w, h, back) = read_bmp(&path).expect("round trip");
-        assert_eq!((w, h), (8, 8));
+        let data = fs::read(&path).unwrap();
+        let (size, stride, back) = parse_bmp(&data).expect("round trip");
+        assert_eq!((size.width, size.height, stride), (8, 8, 32));
         assert_eq!(back, pixels);
+        assert_eq!(back.as_ptr(), data[54..].as_ptr());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -554,11 +560,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fd-icon-bad-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("bad.bmp");
-        fs::write(&path, b"not a bitmap at all").unwrap();
-        assert!(read_bmp(&path).is_none());
-        let truncated = dir.join("short.bmp");
-        fs::write(&truncated, b"BM").unwrap();
-        assert!(read_bmp(&truncated).is_none());
+        assert!(parse_bmp(b"not a bitmap at all").is_none());
+        assert!(parse_bmp(b"BM").is_none());
+        write_bmp(&path, 1, 1, &[0; 4]);
+        let mut oversized = fs::read(&path).unwrap();
+        assert!(parse_bmp(&oversized[..57]).is_none());
+        oversized[18..22].copy_from_slice(&i32::MAX.to_le_bytes());
+        assert!(parse_bmp(&oversized).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

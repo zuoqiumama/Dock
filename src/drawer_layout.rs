@@ -60,7 +60,7 @@ pub struct Metrics {
     pub cols: usize,
     pub lpad: f32,
     pub cell_w: f32,
-    pub cell_h: f32,
+    pub cell_h: f32, // minimum row height, also reserved for an empty section
     pub gap_x: f32,
     pub gap_y: f32,
     pub header_h: f32,
@@ -84,8 +84,8 @@ pub struct Cell {
 pub struct Band {
     pub section: usize,
     pub header: Rect,
-    pub grid_top: f32,
     pub grid_bottom: f32,
+    first_cell: usize,
 }
 
 pub struct Layout {
@@ -94,20 +94,10 @@ pub struct Layout {
     pub content_h: f32,
 }
 
-fn rows_for(count: usize, cols: usize) -> usize {
-    // Empty sections still reserve one row so there's something to drop into.
-    if count == 0 {
-        1
-    } else {
-        count.div_ceil(cols)
-    }
-}
-
 /// Lay sections out top-to-bottom in content space (y = 0 at the first header).
-pub fn compute(sections: &[Section], m: &Metrics) -> Layout {
+pub fn compute(sections: &[Section], m: &Metrics, cell_height: impl Fn(usize) -> f32) -> Layout {
     let mut cells = Vec::new();
     let mut bands = Vec::new();
-    let row_stride = m.cell_h + m.gap_y;
     let mut y = 0.0f32;
     for (si, sec) in sections.iter().enumerate() {
         let header = Rect {
@@ -116,29 +106,35 @@ pub fn compute(sections: &[Section], m: &Metrics) -> Layout {
             right: m.width - m.lpad,
             bottom: y + m.header_h,
         };
-        let grid_top = y + m.header_h;
-        for (i, &entry) in sec.entries.iter().enumerate() {
-            let col = (i % m.cols) as f32;
-            let row = (i / m.cols) as f32;
-            let left = m.lpad + col * (m.cell_w + m.gap_x);
-            let top = grid_top + row * row_stride;
-            cells.push(Cell {
-                entry,
-                rect: Rect {
-                    left,
-                    top,
-                    right: left + m.cell_w,
-                    bottom: top + m.cell_h,
-                },
-            });
+        let first_cell = cells.len();
+        let mut top = header.bottom;
+        let mut grid_bottom = top + m.cell_h;
+        for row in sec.entries.chunks(m.cols) {
+            let height = row
+                .iter()
+                .copied()
+                .map(&cell_height)
+                .fold(m.cell_h, f32::max);
+            grid_bottom = top + height;
+            for (col, &entry) in row.iter().enumerate() {
+                let left = m.lpad + col as f32 * (m.cell_w + m.gap_x);
+                cells.push(Cell {
+                    entry,
+                    rect: Rect {
+                        left,
+                        top,
+                        right: left + m.cell_w,
+                        bottom: grid_bottom,
+                    },
+                });
+            }
+            top = grid_bottom + m.gap_y;
         }
-        let rows = rows_for(sec.entries.len(), m.cols) as f32;
-        let grid_bottom = grid_top + rows * m.cell_h + (rows - 1.0) * m.gap_y;
         bands.push(Band {
             section: si,
             header,
-            grid_top,
             grid_bottom,
+            first_cell,
         });
         y = grid_bottom + m.section_gap;
     }
@@ -174,9 +170,10 @@ pub fn drop_target(
     // Drop on a cell's right half inserts after it (the +cell_w*0.5 bias).
     let col = (((x - m.lpad + m.cell_w * 0.5) / (m.cell_w + m.gap_x)).floor() as i32)
         .clamp(0, m.cols as i32) as usize;
-    let rel_y = (y - band.grid_top).max(0.0);
-    let row = (rel_y / (m.cell_h + m.gap_y)).floor() as usize;
-    let index = (row * m.cols + col).min(count);
+    // The gap below a row belongs to that row until the next row starts.
+    let cells = &layout.cells[band.first_cell..band.first_cell + count];
+    let row_start = cells.partition_point(|cell| cell.rect.bottom + m.gap_y <= y);
+    let index = (row_start + col).min(count);
     Some((band.section, index))
 }
 
@@ -232,12 +229,60 @@ mod tests {
         let cats = Categories::default(); // all uncategorized
         let sections = sectionize(&keys, &cats);
         let m = metrics();
-        let layout = compute(&sections, &m);
+        let layout = compute(&sections, &m, |_| m.cell_h);
         // Header is y in [0,10), grid starts at 10. First cell center ~ (10,20).
         let (sec, idx) = drop_target(&sections, &layout, &m, 5.0, 20.0).unwrap();
         assert_eq!(sec, 0);
         assert_eq!(idx, 0); // left half of first cell → before it
         let (_, idx_after) = drop_target(&sections, &layout, &m, 18.0, 20.0).unwrap();
         assert_eq!(idx_after, 1); // right half of first cell → after it
+    }
+
+    #[test]
+    fn wrapped_labels_expand_only_their_row_and_drops_follow_the_drawn_bounds() {
+        let keys: Vec<String> = (0..6).map(|i| i.to_string()).collect();
+        let mut categories = Categories::default();
+        let group = categories.add("games");
+        categories.add("empty");
+        for (slot, entry) in [2, 0, 4, 1, 3].into_iter().enumerate() {
+            categories.move_item(&keys[entry], Some(group), slot);
+        }
+        let sections = sectionize(&keys, &categories);
+        let m = Metrics {
+            cols: 2,
+            gap_y: 2.0,
+            section_gap: 6.0,
+            ..metrics()
+        };
+        let heights = [42.0, 10.0, 24.0, 28.0, 9.0, 20.0];
+        let layout = compute(&sections, &m, |entry| heights[entry]);
+        let bounds: Vec<_> = layout
+            .cells
+            .iter()
+            .map(|cell| (cell.entry, cell.rect.top, cell.rect.bottom))
+            .collect();
+        assert_eq!(
+            bounds,
+            [
+                (2, 10.0, 52.0),
+                (0, 10.0, 52.0),
+                (4, 54.0, 74.0),
+                (1, 54.0, 74.0),
+                (3, 76.0, 104.0),
+                (5, 156.0, 176.0)
+            ]
+        );
+        assert_eq!(layout.content_h, 182.0);
+
+        let drop_at = |x, y| drop_target(&sections, &layout, &m, x, y).unwrap();
+        assert_eq!(drop_at(0.0, 51.0), (0, 0));
+        assert_eq!(drop_at(18.0, 53.0), (0, 1));
+        assert_eq!(drop_at(0.0, 54.0), (0, 2));
+        assert_eq!(drop_at(99.0, 80.0), (0, 5));
+        assert_eq!(drop_at(0.0, 106.0), (0, 5));
+        assert_eq!(drop_at(0.0, 107.0), (1, 0));
+        assert_eq!(drop_at(30.0, 132.0), (1, 0));
+        assert_eq!(drop_at(0.0, 156.0), (2, 0));
+        assert_eq!(drop_at(0.0, 200.0), (2, 1));
     }
 }

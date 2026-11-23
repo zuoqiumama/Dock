@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::*;
 use windows::Foundation::Numerics::Matrix3x2;
@@ -87,17 +87,16 @@ const COLS: usize = 5;
 const CELL_W: f32 = 86.0;
 const CELL_H: f32 = 69.0;
 const ICON: f32 = 34.0;
+const ICON_TOP: f32 = 8.0;
+const LABEL_TOP: f32 = ICON_TOP + ICON + 4.0;
+const LABEL_INSET: f32 = 2.0;
+const LABEL_BOTTOM_PAD: f32 = 4.0;
 const GAP_X: f32 = 4.0;
 const GAP_Y: f32 = 2.0;
 const OPEN_ANIM_SECS: f32 = 0.26;
 const CLOSE_ANIM_SECS: f32 = 0.13;
 /// How far (device px @96dpi) the panel rises into place as it pops open.
 const RISE: f32 = 12.0;
-const TILE_RISE: f32 = 9.0;
-const HEADER_RISE: f32 = 6.0;
-/// Seconds the open "cascade" front takes to sweep top→bottom across the viewport,
-/// so headers and tiles assemble as one wave instead of a flat per-index stagger.
-const WAVE_SECS: f32 = 0.09;
 const SECTION_H: f32 = 26.0; // per-category header row height
 const SECTION_GAP: f32 = 6.0; // vertical gap between category sections
 const ADD_H: f32 = 34.0; // fixed footer with the "new category" button
@@ -108,7 +107,9 @@ const REOPEN_GUARD_MS: u32 = 220;
 /// drawer is open, so icons stream in without stalling the first frame.
 const ICON_DECODE_BATCH: usize = 6;
 const TIMER_ICON_LOAD: usize = 3;
-const TIMER_ICON_LOAD_MS: u32 = 30;
+const TIMER_ICON_LOAD_MS: u32 = 16;
+const TIMER_ICON_REVEAL: usize = 4;
+const ICON_REVEAL_GRACE: Duration = Duration::from_millis(240);
 /// Posted by the background extraction thread once its batch is on disk.
 pub(crate) const WM_APP_ICONS_READY: u32 = WM_APP + 0x25;
 
@@ -131,6 +132,8 @@ pub fn owns_window(hwnd: HWND) -> bool {
 }
 
 thread_local! {
+    // Across opens keep only heights; the drawer owns the font while it is open.
+    static LABEL_HEIGHTS: RefCell<LabelHeights> = RefCell::new(LabelHeights::default());
     static CLICK_AWAY_GUARD: RefCell<Option<ReopenGuard>> = const { RefCell::new(None) };
     // Extracted icon BMPs, keyed by entry key. Filled by the helper-process
     // extraction (`drawer_icons`); decoded into GPU bitmaps when the drawer opens.
@@ -152,6 +155,7 @@ thread_local! {
 
 struct Entry {
     label: String,
+    tile_height: f32,
     key: String,          // stable id for category assignment
     path: Option<String>, // filesystem path, when it is one
     pidl: Option<Pidl>,   // absolute PIDL, for virtual items (此电脑 / 回收站 / …)
@@ -168,6 +172,12 @@ struct LaunchTarget {
 }
 
 impl Entry {
+    fn icon_source(&self) -> Option<&str> {
+        self.path
+            .as_deref()
+            .or_else(|| desktop_scan::virtual_icon_source(&self.key))
+    }
+
     fn launch_target(&self) -> LaunchTarget {
         LaunchTarget {
             path: self.path.clone(),
@@ -229,6 +239,7 @@ struct Drawer {
     section: IDWriteTextFormat,
     count: IDWriteTextFormat,
     icons: IDWriteTextFormat,
+    dwrite: IDWriteFactory,
     label: IDWriteTextFormat,
     glyph: IDWriteTextFormat,
     entries: Vec<Entry>,
@@ -256,13 +267,46 @@ struct Drawer {
     closing: bool,
     desktop_refresh_pending: bool,
     reduced_motion: bool,
+    animating: bool,
     anim_start: Instant,
     motion_from: PanelMotion,
-    cascade_suppressed: bool,
     pending_icons: Vec<usize>, // entry indices still waiting for a GPU bitmap
+    icon_timer_armed: bool,
+    icon_reveal: IconReveal,
+    icon_view_keys: Vec<String>,
     icon_results: Option<std::sync::mpsc::Receiver<Vec<(String, PathBuf)>>>,
-    extracting: bool,             // a background icon-extraction batch is in flight
     extraction_keys: Vec<String>, // keys sent to the background batch (failed ones are skipped later)
+}
+
+/// Normally the visible grid changes from placeholders to real icons in one present.
+/// A slow Shell provider may hold up one tile. Show the ready set once after a grace
+/// period, then wait for the rest; the timer is never armed while nothing is ready.
+#[derive(Default)]
+struct IconReveal {
+    deadline: Option<Instant>,
+    partial_shown: bool,
+}
+
+impl IconReveal {
+    fn should_present(&mut self, now: Instant, ready: bool, unfinished: bool) -> bool {
+        if !unfinished {
+            *self = Self::default();
+            return ready;
+        }
+        if !ready {
+            self.deadline = None;
+            return false;
+        }
+        if self.partial_shown {
+            return false;
+        }
+        if now < *self.deadline.get_or_insert(now + ICON_REVEAL_GRACE) {
+            return false;
+        }
+        self.deadline = None;
+        self.partial_shown = true;
+        true
+    }
 }
 
 fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
@@ -289,11 +333,6 @@ fn in_rect(rc: &D2D_RECT_F, x: f32, y: f32) -> bool {
 fn smoothstep(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
-}
-
-fn ease_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
 }
 
 fn ease_in_cubic(t: f32) -> f32 {
@@ -351,14 +390,6 @@ fn consume_reopen_guard(owner: HWND, now: u32) -> bool {
 
 fn clear_reopen_guard() {
     CLICK_AWAY_GUARD.with(|slot| *slot.borrow_mut() = None);
-}
-
-fn offset_rect(r: D2D_RECT_F, dx: f32, dy: f32) -> D2D_RECT_F {
-    rect(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy)
-}
-
-fn risen_rect(r: D2D_RECT_F, progress: f32, rise: f32) -> D2D_RECT_F {
-    offset_rect(r, 0.0, (1.0 - progress) * rise)
 }
 
 /// Matrix product `a * b` (apply `a`, then `b`) — composes the scroll + open transforms.
@@ -449,6 +480,71 @@ fn metrics(width: f32, dpi: f32) -> drawer_layout::Metrics {
         gap_y: s(GAP_Y),
         header_h: s(SECTION_H),
         section_gap: s(SECTION_GAP),
+    }
+}
+
+unsafe fn app_label_format(factory: &IDWriteFactory, dpi: f32) -> Result<IDWriteTextFormat> {
+    let format = factory.CreateTextFormat(
+        w!("Microsoft YaHei UI"),
+        None,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        11.5 * dpi,
+        w!(""),
+    )?;
+    format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+    format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+    Ok(format)
+}
+
+#[derive(Default)]
+struct LabelHeights {
+    width: f32,
+    dpi: f32,
+    by_name: HashMap<String, f32>,
+}
+
+impl LabelHeights {
+    unsafe fn measure(
+        &mut self,
+        entries: &mut [Entry],
+        factory: &IDWriteFactory,
+        format: &IDWriteTextFormat,
+        cell_width: f32,
+        dpi: f32,
+    ) -> Result<()> {
+        // Rounding down also covers subpixel differences between grid columns.
+        let width = (cell_width - 2.0 * LABEL_INSET * dpi).floor().max(1.0);
+        if self.width != width || self.dpi != dpi {
+            self.by_name.clear();
+            self.width = width;
+            self.dpi = dpi;
+        }
+        // Keep only this desktop snapshot. A rename is a cache miss even if its key survives.
+        let mut current = HashMap::with_capacity(entries.len());
+        for entry in entries {
+            if let Some(&tile_height) = current.get(&entry.label) {
+                entry.tile_height = tile_height;
+                continue;
+            }
+            let (name, tile_height) = match self.by_name.remove_entry(&entry.label) {
+                Some(cached) => cached,
+                None => {
+                    let layout =
+                        factory.CreateTextLayout(&wide(&entry.label), format, width, f32::MAX)?;
+                    let mut measured = DWRITE_TEXT_METRICS::default();
+                    layout.GetMetrics(&mut measured)?;
+                    let tile_height = (LABEL_TOP + LABEL_BOTTOM_PAD) * dpi + measured.height.ceil();
+                    (entry.label.clone(), tile_height)
+                }
+            };
+            entry.tile_height = tile_height;
+            current.insert(name, tile_height);
+        }
+        self.by_name = current;
+        Ok(())
     }
 }
 
@@ -546,20 +642,6 @@ impl Drawer {
         panel_transform(motion, self.anchor_x, self.height, self.dpi)
     }
 
-    /// Per-row open progress (0→1) for a content-space element at vertical `content_top`.
-    /// Elements near the top of the viewport start first and lower ones follow, so the
-    /// scrollable content — section headers and tiles — assembles as a single
-    /// top-to-bottom wave. Closing and reopened panels keep the content assembled.
-    fn row_progress(&self, elapsed: f32, content_top: f32) -> f32 {
-        if self.reduced_motion || self.closing || self.cascade_suppressed {
-            return 1.0;
-        }
-        let frac = ((content_top - self.scroll) / self.viewport_h.max(1.0)).clamp(0.0, 1.0);
-        let delay = frac * WAVE_SECS;
-        let span = (OPEN_ANIM_SECS - WAVE_SECS).max(0.001);
-        ease_out_cubic((elapsed - delay) / span)
-    }
-
     /// Recompute the sections + geometry from the current entries and categories,
     /// keeping the scroll position and the focused entry's stable key valid.
     fn relayout(&mut self) {
@@ -579,10 +661,13 @@ impl Drawer {
             }
             self.sections.retain(|section| !section.entries.is_empty());
         }
-        self.layout = drawer_layout::compute(&self.sections, &metrics(self.width, self.dpi));
+        self.layout = drawer_layout::compute(&self.sections, &metrics(self.width, self.dpi), |i| {
+            self.entries[i].tile_height
+        });
         self.focused = focused_cell_for_key(&keys, &self.layout.cells, focused_key.as_deref());
         self.max_scroll = (self.layout.content_h - self.viewport_h).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.max_scroll);
+        self.icon_viewport_changed();
     }
 
     /// Map a client point through the inverse panel transform into un-scrolled content.
@@ -598,13 +683,12 @@ impl Drawer {
     }
 
     /// The layout cell index under a client-space point, at its current animated pose.
-    fn hit_cell(&self, x: f32, y: f32, motion: PanelMotion, elapsed: f32) -> Option<usize> {
+    fn hit_cell(&self, x: f32, y: f32, motion: PanelMotion) -> Option<usize> {
         let (cx, cy) = self.content_point(x, y, motion)?;
-        self.layout.cells.iter().position(|cell| {
-            let progress = self.row_progress(elapsed, cell.rect.top);
-            let cell = risen_rect(to_d2d(cell.rect), progress, TILE_RISE * self.dpi);
-            in_rect(&cell, cx, cy)
-        })
+        self.layout
+            .cells
+            .iter()
+            .position(|cell| in_rect(&to_d2d(cell.rect), cx, cy))
     }
 
     /// True if a client-space point is over the "new category" button.
@@ -621,14 +705,11 @@ impl Drawer {
         x: f32,
         y: f32,
         motion: PanelMotion,
-        elapsed: f32,
     ) -> Option<(usize, HeaderAction)> {
         let (cx, cy) = self.content_point(x, y, motion)?;
         for band in &self.layout.bands {
             if let SectionKind::Custom(ci) = self.sections[band.section].kind {
-                let progress = self.row_progress(elapsed, band.header.top);
-                let header = risen_rect(to_d2d(band.header), progress, HEADER_RISE * self.dpi);
-                let (rename, delete) = header_action_rects(header, self.dpi);
+                let (rename, delete) = header_action_rects(to_d2d(band.header), self.dpi);
                 if in_rect(&delete, cx, cy) {
                     return Some((ci, HeaderAction::Delete));
                 }
@@ -675,7 +756,10 @@ fn header_action_rects(header: D2D_RECT_F, dpi: f32) -> (D2D_RECT_F, D2D_RECT_F)
 
 /// Build the drawer's entries from the cached desktop-program scan, attaching a fallback
 /// glyph/color for entries whose real icon cannot be extracted.
-unsafe fn build_entries(categories: &Categories) -> Vec<Entry> {
+unsafe fn build_entries(categories: &Categories, previous: &[Entry]) -> Vec<Entry> {
+    // A scan can finish between two decode batches. Carry over the bitmap actually
+    // on screen; a staged cache hit must still wait for the rest of its viewport.
+    let displayed: HashMap<_, _> = previous.iter().map(|e| (e.key.as_str(), &e.icon)).collect();
     let mut entries: Vec<Entry> = desktop_scan::snapshot()
         .into_iter()
         .filter(|d| !categories.is_hidden(&d.key))
@@ -683,10 +767,14 @@ unsafe fn build_entries(categories: &Categories) -> Vec<Entry> {
             let (glyph, color) = fallback_visual(d.kind);
             Entry {
                 label: d.label,
+                tile_height: 0.0,
+                icon: match displayed.get(d.key.as_str()) {
+                    Some(icon) => (*icon).clone(),
+                    None => cached_icon(&d.key),
+                },
                 key: d.key,
                 path: d.path,
                 pidl: d.pidl,
-                icon: None,
                 preloaded_icon: None,
                 glyph,
                 color,
@@ -716,26 +804,61 @@ fn attach_preloaded_icons(entries: &mut [Entry]) {
     });
 }
 
-/// The `(key, path)` jobs for entries that still need an icon extracted — skipping
-/// keys that already failed once this session.
-fn missing_extraction_jobs(entries: &[Entry]) -> Vec<(String, String)> {
-    let failed = FAILED_EXTRACT.with(|f| f.borrow().clone());
-    entries
+fn icons_to_decode(entries: &[Entry]) -> Vec<usize> {
+    BITMAP_CACHE.with_borrow(|cache| {
+        entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.icon.is_none()
+                    && entry.preloaded_icon.is_some()
+                    && !cache.contains_key(&entry.key)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    })
+}
+
+fn visible_tile_indices(
+    cells: &[drawer_layout::Cell],
+    scroll: f32,
+    viewport_h: f32,
+) -> impl Iterator<Item = usize> + '_ {
+    cells
         .iter()
-        .filter_map(|entry| {
-            if entry.preloaded_icon.is_some() {
+        .filter(move |cell| cell.rect.bottom >= scroll && cell.rect.top <= scroll + viewport_h)
+        .map(|cell| cell.entry)
+}
+
+/// Return a small batch for visible tiles first. Once they have all been attempted,
+/// extract the remaining tiles together so scrolling can reuse their bitmaps.
+fn missing_extraction_jobs(
+    entries: &[Entry],
+    cells: &[drawer_layout::Cell],
+    scroll: f32,
+    viewport_h: f32,
+) -> Vec<(String, String)> {
+    FAILED_EXTRACT.with(|failed| {
+        let failed = failed.borrow();
+        let job = |index: usize| {
+            let entry = &entries[index];
+            if entry.preloaded_icon.is_some() || failed.contains(&entry.key) {
                 return None;
             }
             entry
-                .path
-                .clone()
-                .or_else(|| {
-                    crate::desktop_scan::virtual_icon_source(&entry.key).map(str::to_string)
-                })
-                .map(|source| (entry.key.clone(), source))
-        })
-        .filter(|(key, _)| !failed.contains(key))
-        .collect()
+                .icon_source()
+                .map(|source| (entry.key.clone(), source.to_owned()))
+        };
+        let visible: Vec<_> = visible_tile_indices(cells, scroll, viewport_h)
+            .filter_map(job)
+            .take(ICON_DECODE_BATCH)
+            .collect();
+        if visible.is_empty() {
+            (0..entries.len()).filter_map(job).collect()
+        } else {
+            visible
+        }
+    })
 }
 
 /// Remember which job keys produced no BMP, so they are not retried every open.
@@ -805,24 +928,134 @@ pub unsafe fn desktop_ready() {
 /// Successfully decoded bitmaps join `BITMAP_CACHE` so later opens reuse them.
 unsafe fn decode_pending_batch(
     dc: &ID2D1DeviceContext,
-    entries: &mut [Entry],
+    entries: &[Entry],
     pending: &mut Vec<usize>,
 ) -> bool {
     let take = pending.len().min(ICON_DECODE_BATCH);
     for _ in 0..take {
         let Some(idx) = pending.pop() else { break };
-        let Some(entry) = entries.get_mut(idx) else {
+        let Some(entry) = entries.get(idx) else {
             continue;
         };
         if let Some(bmp) = entry.preloaded_icon.as_deref() {
             if let Some(icon) = unsafe { crate::drawer_icons::load_icon_bitmap(dc, bmp) } {
                 let key = entry.key.clone();
-                BITMAP_CACHE.with(|c| c.borrow_mut().insert(key.clone(), icon.clone()));
-                entry.icon = Some(icon);
+                BITMAP_CACHE.with(|c| c.borrow_mut().insert(key, icon));
             }
         }
     }
     !pending.is_empty()
+}
+
+impl Drawer {
+    /// Entry.icon is the presented bitmap. Decoders only populate BITMAP_CACHE;
+    /// hover, input and opening-animation frames must never expose half a batch.
+    fn update_visible_icons(&mut self, hwnd: HWND) -> bool {
+        if self.closing {
+            return false;
+        }
+        let visible = || visible_tile_indices(&self.layout.cells, self.scroll, self.viewport_h);
+        BITMAP_CACHE.with_borrow(|cache| {
+            let mut ready = false;
+            let mut unfinished = false;
+            FAILED_EXTRACT.with_borrow(|failed| {
+                for index in visible() {
+                    let entry = &self.entries[index];
+                    if entry.icon.is_some() {
+                        continue;
+                    }
+                    if cache.contains_key(&entry.key) {
+                        ready = true;
+                    } else if entry.preloaded_icon.is_some() {
+                        unfinished |= self.pending_icons.contains(&index);
+                    } else {
+                        unfinished |= entry.icon_source().is_some() && !failed.contains(&entry.key);
+                    }
+                    if ready && unfinished {
+                        break;
+                    }
+                }
+            });
+            let previous = self.icon_reveal.deadline;
+            let mut present = self
+                .icon_reveal
+                .should_present(Instant::now(), ready, unfinished);
+            if previous != self.icon_reveal.deadline {
+                unsafe {
+                    if self.icon_reveal.deadline.is_some() {
+                        if SetTimer(
+                            hwnd,
+                            TIMER_ICON_REVEAL,
+                            ICON_REVEAL_GRACE.as_millis() as u32,
+                            None,
+                        ) == 0
+                        {
+                            self.icon_reveal.deadline = None;
+                            self.icon_reveal.partial_shown = true;
+                            present = ready;
+                        }
+                    } else {
+                        let _ = KillTimer(hwnd, TIMER_ICON_REVEAL);
+                    }
+                }
+            }
+            if present {
+                for index in visible() {
+                    let entry = &mut self.entries[index];
+                    if entry.icon.is_none() {
+                        entry.icon = cache.get(&entry.key).cloned();
+                    }
+                }
+            }
+            present
+        })
+    }
+
+    fn icon_viewport_changed(&mut self) {
+        let hwnd = HWND(PANEL_HWND.load(Ordering::Relaxed) as *mut c_void);
+        let keys = || {
+            visible_tile_indices(&self.layout.cells, self.scroll, self.viewport_h)
+                .map(|index| self.entries[index].key.as_str())
+        };
+        if keys().ne(self.icon_view_keys.iter().map(String::as_str)) {
+            if self.icon_reveal.deadline.is_some() {
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_ICON_REVEAL);
+                }
+            }
+            self.icon_reveal = IconReveal::default();
+            self.icon_view_keys = keys().map(str::to_owned).collect();
+        }
+        prioritize_visible_icons(
+            &mut self.pending_icons,
+            &self.layout.cells,
+            self.scroll,
+            self.viewport_h,
+        );
+        self.update_visible_icons(hwnd);
+    }
+}
+
+/// Decode uses pop(), so put the visible cells at the end in reverse display order.
+fn prioritize_visible_icons(
+    pending: &mut [usize],
+    cells: &[drawer_layout::Cell],
+    scroll: f32,
+    viewport_h: f32,
+) {
+    if pending.len() < 2 {
+        return;
+    }
+    let visible_rank: HashMap<usize, usize> = visible_tile_indices(cells, scroll, viewport_h)
+        .enumerate()
+        .map(|(rank, entry)| (entry, rank))
+        .collect();
+    pending.sort_unstable_by_key(|index| {
+        std::cmp::Reverse((
+            visible_rank.get(index).copied().unwrap_or(usize::MAX),
+            *index,
+        ))
+    });
 }
 
 /// Start loading icons without blocking the open:
@@ -834,17 +1067,34 @@ unsafe fn decode_pending_batch(
 ///   when its results arrive (`WM_APP_ICONS_READY`) they join the same decode
 ///   queue. A hung/crashed helper costs icons, never the open.
 unsafe fn schedule_icon_load(hwnd: HWND, panel: &mut Drawer) {
-    if !panel.pending_icons.is_empty() {
-        let _ = SetTimer(hwnd, TIMER_ICON_LOAD, TIMER_ICON_LOAD_MS, None);
-    }
-    if panel.extracting {
+    if panel.closing {
         return;
     }
-    let jobs = missing_extraction_jobs(&panel.entries);
+    if !panel.pending_icons.is_empty() {
+        prioritize_visible_icons(
+            &mut panel.pending_icons,
+            &panel.layout.cells,
+            panel.scroll,
+            panel.viewport_h,
+        );
+        // Re-arming a Win32 timer resets its deadline. Keep the first batch on time
+        // even when several cached Shell batches finish before the next decode.
+        if !panel.icon_timer_armed {
+            panel.icon_timer_armed = SetTimer(hwnd, TIMER_ICON_LOAD, TIMER_ICON_LOAD_MS, None) != 0;
+        }
+    }
+    if panel.icon_results.is_some() {
+        return;
+    }
+    let jobs = missing_extraction_jobs(
+        &panel.entries,
+        &panel.layout.cells,
+        panel.scroll,
+        panel.viewport_h,
+    );
     if jobs.is_empty() {
         return;
     }
-    panel.extracting = true;
     panel.extraction_keys = jobs.iter().map(|(key, _)| key.clone()).collect();
     let (send, receive) = std::sync::mpsc::channel();
     panel.icon_results = Some(receive);
@@ -867,8 +1117,10 @@ unsafe fn schedule_icon_load(hwnd: HWND, panel: &mut Drawer) {
 unsafe fn reload_entries(hwnd: HWND, panel: &mut Drawer, refresh_scan: bool) {
     if refresh_scan {
         desktop_scan::refresh_async(panel.owner, true);
-        // A fresh scan deserves fresh icon attempts.
+        // Keep successes from the in-flight batch, but let a manual refresh retry
+        // failures even when that older batch returns after this click.
         FAILED_EXTRACT.with(|set| set.borrow_mut().clear());
+        panel.extraction_keys.clear();
     }
     let old_keys: Vec<String> = panel
         .entries
@@ -877,25 +1129,27 @@ unsafe fn reload_entries(hwnd: HWND, panel: &mut Drawer, refresh_scan: bool) {
         .collect();
     let focused_key =
         focused_cell_key(&old_keys, &panel.layout.cells, panel.focused).map(str::to_owned);
-    panel.entries = build_entries(&panel.categories);
+    let mut entries = build_entries(&panel.categories, &panel.entries);
+    if let Err(error) = LABEL_HEIGHTS.with_borrow_mut(|cache| {
+        cache.measure(
+            &mut entries,
+            &panel.dwrite,
+            &panel.label,
+            metrics(panel.width, panel.dpi).cell_w,
+            panel.dpi,
+        )
+    }) {
+        crate::error_log::write("应用抽屉名称排版失败", &error);
+        return;
+    }
+    panel.entries = entries;
     let keys: Vec<String> = panel
         .entries
         .iter()
         .map(|entry| entry.key.clone())
         .collect();
     panel.desktop_refresh_pending = false;
-    // Re-seed the decode queue with whatever icons are already cached on disk.
-    panel.pending_icons = panel
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| entry.preloaded_icon.is_some())
-        .map(|(i, _)| i)
-        .collect();
-    panel.pending_icons.reverse();
-    if !panel.extracting {
-        panel.extraction_keys.clear();
-    }
+    panel.pending_icons = icons_to_decode(&panel.entries);
     panel.hovered = -1;
     panel.drag = None;
     panel.relayout_with_focus(keys, focused_key);
@@ -963,6 +1217,15 @@ fn fit_icon(container: D2D_RECT_F, size: D2D_SIZE_F) -> D2D_RECT_F {
     rect(left, top, left + w, top + h)
 }
 
+fn app_label_box(cell: D2D_RECT_F, dpi: f32) -> D2D_RECT_F {
+    rect(
+        cell.left + LABEL_INSET * dpi,
+        cell.top + LABEL_TOP * dpi,
+        cell.right - LABEL_INSET * dpi,
+        cell.bottom,
+    )
+}
+
 /// Draw one program tile (icon + label) into its content-space `cell` rectangle.
 /// `dragging` dims the source tile while it's being dragged elsewhere.
 unsafe fn draw_cell(
@@ -973,6 +1236,11 @@ unsafe fn draw_cell(
     hovered: bool,
     dragging: bool,
 ) {
+    // The swap chain is 8-bit. Tiles below half an alpha step are still invisible
+    // at the start of the panel fade; avoid laying out their labels and fallback glyphs.
+    if a < 0.5 / 255.0 {
+        return;
+    }
     let dc = panel.glass.dc();
     let dpi = panel.dpi;
     let s = |v: f32| v * dpi;
@@ -990,9 +1258,9 @@ unsafe fn draw_cell(
     let center = (cell.left + cell.right) * 0.5;
     let icon_box = rect(
         center - icon_w / 2.0,
-        cell.top + s(8.0),
+        cell.top + s(ICON_TOP),
         center + icon_w / 2.0,
-        cell.top + s(8.0) + s(ICON),
+        cell.top + s(ICON_TOP + ICON),
     );
     match &entry.icon {
         Some(bmp) => {
@@ -1026,26 +1294,19 @@ unsafe fn draw_cell(
             );
         }
     }
-    let label_box = rect(
-        cell.left + s(2.0),
-        icon_box.bottom + s(4.0),
-        cell.right - s(2.0),
-        cell.bottom,
-    );
     draw_text(
         dc,
         &panel.brush,
         &entry.label,
         &panel.label,
-        label_box,
+        app_label_box(cell, dpi),
         material_color(panel.material.text_rgb, 0.98 * alpha),
         false,
     );
 }
 
 unsafe fn render(panel: &Drawer) {
-    let elapsed = panel.anim_start.elapsed().as_secs_f32();
-    let motion = panel.motion_at(elapsed);
+    let motion = panel.motion();
     let a = motion.alpha;
     let dpi = panel.dpi;
     let s = |v: f32| v * dpi;
@@ -1252,10 +1513,7 @@ unsafe fn render(panel: &Drawer) {
             continue;
         }
         let sec = &panel.sections[band.section];
-        // Ride the same top-to-bottom wave as the tiles below this header.
-        let hp = panel.row_progress(elapsed, band.header.top);
-        let ha = a * hp;
-        let hdr = risen_rect(to_d2d(band.header), hp, s(HEADER_RISE));
+        let hdr = to_d2d(band.header);
         let is_custom = matches!(sec.kind, SectionKind::Custom(_));
         let name = if sec.entries.is_empty() {
             sec.name.clone()
@@ -1274,12 +1532,12 @@ unsafe fn render(panel: &Drawer) {
             &name,
             &panel.section,
             label_rc,
-            material_color(panel.material.muted_rgb, ha),
+            material_color(panel.material.muted_rgb, a),
             false,
         );
         panel.brush.SetColor(&material_color(
             panel.material.muted_rgb,
-            panel.material.divider_alpha * ha,
+            panel.material.divider_alpha * a,
         ));
         let ly = hdr.bottom - s(1.0);
         dc.FillRectangle(&rect(hdr.left, ly, hdr.right, ly + s(1.0)), &panel.brush);
@@ -1291,7 +1549,7 @@ unsafe fn render(panel: &Drawer) {
                 "\u{E70F}",
                 &panel.icons,
                 ren,
-                material_color(panel.material.muted_rgb, 0.9 * ha),
+                material_color(panel.material.muted_rgb, 0.9 * a),
                 false,
             );
             draw_text(
@@ -1300,7 +1558,7 @@ unsafe fn render(panel: &Drawer) {
                 "\u{E74D}",
                 &panel.icons,
                 del,
-                material_color(panel.material.muted_rgb, ha),
+                material_color(panel.material.muted_rgb, a),
                 false,
             );
         }
@@ -1317,12 +1575,11 @@ unsafe fn render(panel: &Drawer) {
             .is_some_and(|d| d.active && d.entry == cell.entry);
         let hovered =
             (panel.hovered == i as i32 || panel.focused == Some(i)) && panel.drag.is_none();
-        let cell_p = panel.row_progress(elapsed, cell.rect.top);
         draw_cell(
             panel,
-            risen_rect(to_d2d(cell.rect), cell_p, s(TILE_RISE)),
+            to_d2d(cell.rect),
             &panel.entries[cell.entry],
-            a * cell_p,
+            a,
             hovered,
             drag_src,
         );
@@ -1388,8 +1645,9 @@ unsafe fn render(panel: &Drawer) {
     // --- drag ghost: keep the raw client pointer centred under the base transform ---
     if let Some(drag) = panel.drag.as_ref().filter(|d| d.active) {
         if let Some((px, py)) = inverse_transform_point(base, drag.cur_x, drag.cur_y) {
-            let cw = s(CELL_W);
-            let ch = s(CELL_H);
+            let grid = metrics(panel.width, dpi);
+            let cw = grid.cell_w;
+            let ch = grid.cell_h.max(panel.entries[drag.entry].tile_height);
             let gx = px - cw / 2.0;
             let gy = py - ch / 2.0;
             let gcell = rect(gx, gy, gx + cw, gy + ch);
@@ -1441,28 +1699,35 @@ unsafe fn wake_owner(panel: &Drawer) {
 }
 
 /// Drive the open/close fade. Returns false once settled so the caller stops re-posting.
-unsafe fn animate(hwnd: HWND, panel: &Drawer) -> bool {
-    render(panel);
+unsafe fn animate(hwnd: HWND, panel: &mut Drawer) -> bool {
+    if !panel.animating {
+        return false;
+    }
+    // Sample before drawing so a frame that straddles the end still gets its final pose.
     let elapsed = panel.anim_start.elapsed().as_secs_f32();
+    render(panel);
     if panel.closing && elapsed >= CLOSE_ANIM_SECS {
         let _ = DestroyWindow(hwnd);
         return false;
     }
-    elapsed
+    panel.animating = elapsed
         < if panel.closing {
             CLOSE_ANIM_SECS
         } else {
             OPEN_ANIM_SECS
-        }
+        };
+    panel.animating
 }
 
-unsafe fn start_close(_hwnd: HWND, panel: &mut Drawer) {
+unsafe fn start_close(hwnd: HWND, panel: &mut Drawer) {
     if panel.closing {
         return;
     }
     panel.motion_from = panel.motion();
-    panel.cascade_suppressed = true;
     panel.closing = true;
+    let _ = KillTimer(hwnd, TIMER_ICON_REVEAL);
+    panel.icon_reveal = IconReveal::default();
+    panel.animating = true;
     panel.hovered = -1;
     panel.drag = None;
     let _ = ReleaseCapture();
@@ -1481,12 +1746,15 @@ unsafe fn reopen(hwnd: HWND, panel: &mut Drawer) {
     }
     panel.motion_from = panel.motion();
     panel.closing = false;
+    panel.animating = !panel.reduced_motion;
     panel.anim_start = if panel.reduced_motion {
         Instant::now() - std::time::Duration::from_secs(1)
     } else {
         Instant::now()
     };
     apply_pending_desktop_refresh(hwnd, panel);
+    panel.icon_viewport_changed();
+    schedule_icon_load(hwnd, panel);
     render(panel);
     let _ = SetForegroundWindow(hwnd);
     wake_owner(panel);
@@ -1505,7 +1773,7 @@ pub unsafe fn animate_frame() -> bool {
         return false;
     }
 
-    animate(hwnd, &*ptr)
+    animate(hwnd, &mut *ptr)
 }
 
 /// Press on a tile arms a potential drag (it becomes a plain click if it never moves
@@ -1514,9 +1782,7 @@ unsafe fn on_down(hwnd: HWND, panel: &mut Drawer, x: f32, y: f32) {
     if panel.closing {
         return;
     }
-    let elapsed = panel.anim_start.elapsed().as_secs_f32();
-    let motion = panel.motion_at(elapsed);
-    if let Some(ci) = panel.hit_cell(x, y, motion, elapsed) {
+    if let Some(ci) = panel.hit_cell(x, y, panel.motion()) {
         panel.drag = Some(DragState {
             entry: panel.layout.cells[ci].entry,
             start_x: x,
@@ -1547,12 +1813,8 @@ unsafe fn on_move(panel: &mut Drawer, x: f32, y: f32) {
         }
         return;
     }
-    let elapsed = panel.anim_start.elapsed().as_secs_f32();
-    let motion = panel.motion_at(elapsed);
-    let hovered = panel
-        .hit_cell(x, y, motion, elapsed)
-        .map(|i| i as i32)
-        .unwrap_or(-1);
+    let motion = panel.motion();
+    let hovered = panel.hit_cell(x, y, motion).map(|i| i as i32).unwrap_or(-1);
     let add_hovered = panel.hit_add_button(x, y, motion);
     if hovered != panel.hovered || add_hovered != panel.add_hovered {
         panel.hovered = hovered;
@@ -2089,7 +2351,11 @@ unsafe fn handle_scroll(panel: &mut Drawer, delta: f32) {
         return;
     }
     let step = (CELL_H + GAP_Y) * panel.dpi;
-    panel.scroll = (panel.scroll - (delta / 120.0) * step).clamp(0.0, panel.max_scroll);
+    let scroll = (panel.scroll - (delta / 120.0) * step).clamp(0.0, panel.max_scroll);
+    if scroll != panel.scroll {
+        panel.scroll = scroll;
+        panel.icon_viewport_changed();
+    }
     render(panel);
 }
 
@@ -2108,10 +2374,9 @@ unsafe fn on_up(hwnd: HWND, panel: &mut Drawer, x: f32, y: f32) -> DrawerAction 
             return DrawerAction::Launch(panel.entries[drag.entry].launch_target());
         }
     } else {
-        let elapsed = panel.anim_start.elapsed().as_secs_f32();
-        let motion = panel.motion_at(elapsed);
+        let motion = panel.motion();
         // Not a tile press: category rename/delete controls, then the "new category" button.
-        if let Some((ci, action)) = panel.hit_header_action(x, y, motion, elapsed) {
+        if let Some((ci, action)) = panel.hit_header_action(x, y, motion) {
             match action {
                 HeaderAction::Delete => delete_category(panel, ci),
                 HeaderAction::Rename => return DrawerAction::Rename(ci),
@@ -2151,17 +2416,33 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
 
     desktop_scan::refresh_async(dock_hwnd, false);
     let categories = categories::load();
-    let mut entries = build_entries(&categories);
     let available = (work.right - work.left - (16.0 * dpi) as i32).max(1) as f32;
     let cols = crate::geometry::columns(available, s(LPAD), s(CELL_W), s(GAP_X), COLS);
     let width =
         (s(LPAD) * 2.0 + cols as f32 * s(CELL_W) + cols.saturating_sub(1) as f32 * s(GAP_X))
             .min(available);
 
-    // Lay the categorized content out (pure geometry) to learn its full height.
+    // Use the drawing font and final column width before sizing the popup.
+    let grid = metrics(width, dpi);
+    let mut entries = build_entries(&categories, &[]);
+    let fonts = (|| -> Result<_> {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let label = app_label_format(&factory, dpi)?;
+        LABEL_HEIGHTS.with_borrow_mut(|cache| {
+            cache.measure(&mut entries, &factory, &label, grid.cell_w, dpi)
+        })?;
+        Ok((factory, label))
+    })();
+    let (dwrite, label) = match fonts {
+        Ok(fonts) => fonts,
+        Err(error) => {
+            crate::error_log::write("应用抽屉名称排版失败", &error);
+            return;
+        }
+    };
     let keys: Vec<String> = entries.iter().map(|e| e.key.clone()).collect();
     let sections = drawer_layout::sectionize(&keys, &categories);
-    let layout = drawer_layout::compute(&sections, &metrics(width, dpi));
+    let layout = drawer_layout::compute(&sections, &grid, |i| entries[i].tile_height);
     let content_h = layout.content_h;
 
     // Clamp the height to what fits above the dock on this monitor.
@@ -2240,7 +2521,7 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         }
     };
 
-    let (brush, title, section, count, icons, label, glyph) = match resources(glass.dc(), dpi) {
+    let (brush, title, section, count, icons, glyph) = match resources(glass.dc(), &dwrite, dpi) {
         Ok(resources) => resources,
         Err(error) => {
             crate::error_log::write("应用抽屉字体初始化失败", &error);
@@ -2252,17 +2533,11 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
     // The drawer shares the dock's Direct2D device, so cached bitmaps are reused
     // directly — nothing to upload. Only entries without a cached bitmap fall through
     // to the batched decode timer.
-    let mut pending_icons: Vec<usize> = Vec::new();
-    for (i, entry) in entries.iter_mut().enumerate() {
-        match cached_icon(&entry.key) {
-            Some(icon) => entry.icon = Some(icon),
-            None => {
-                if entry.preloaded_icon.is_some() {
-                    pending_icons.push(i);
-                }
-            }
-        }
-    }
+    let pending_icons = icons_to_decode(&entries);
+    let icon_view_keys = visible_tile_indices(&layout.cells, 0.0, viewport_h)
+        .map(|index| entries[index].key.clone())
+        .collect();
+    let reduced_motion = crate::dock_layout(dock_hwnd).reduce_motion;
 
     let panel = Box::into_raw(Box::new(Drawer {
         lifetime: Rc::new(()),
@@ -2274,6 +2549,7 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         section,
         count,
         icons,
+        dwrite,
         label,
         glyph,
         entries,
@@ -2300,16 +2576,18 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         menu_open: false,
         closing: false,
         desktop_refresh_pending: false,
-        reduced_motion: crate::dock_layout(dock_hwnd).reduce_motion,
-        anim_start: if crate::dock_layout(dock_hwnd).reduce_motion {
+        reduced_motion,
+        animating: !reduced_motion,
+        anim_start: if reduced_motion {
             Instant::now() - std::time::Duration::from_secs(1)
         } else {
             Instant::now()
         },
         motion_from: PanelMotion::HIDDEN,
-        cascade_suppressed: false,
         pending_icons,
-        extracting: false,
+        icon_timer_armed: false,
+        icon_reveal: IconReveal::default(),
+        icon_view_keys,
         icon_results: None,
         extraction_keys: Vec::new(),
     }));
@@ -2326,6 +2604,7 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
 /// Build the brush and text formats for the drawer.
 unsafe fn resources(
     dc: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
     dpi: f32,
 ) -> Result<(
     ID2D1SolidColorBrush,
@@ -2334,10 +2613,8 @@ unsafe fn resources(
     IDWriteTextFormat,
     IDWriteTextFormat,
     IDWriteTextFormat,
-    IDWriteTextFormat,
 )> {
     let brush = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
-    let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
     let make = |family: PCWSTR, size: f32| -> Result<IDWriteTextFormat> {
         dwrite.CreateTextFormat(
@@ -2352,35 +2629,30 @@ unsafe fn resources(
     };
 
     let title = crate::panel_chrome::text_format(
-        &dwrite,
+        dwrite,
         17.0 * dpi,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         DWRITE_TEXT_ALIGNMENT_LEADING,
     )?;
     let section = crate::panel_chrome::text_format(
-        &dwrite,
+        dwrite,
         12.0 * dpi,
         DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_TEXT_ALIGNMENT_LEADING,
     )?;
     let count = crate::panel_chrome::text_format(
-        &dwrite,
+        dwrite,
         11.5 * dpi,
         DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_TEXT_ALIGNMENT_TRAILING,
     )?;
-    let icons = crate::panel_chrome::icon_format(&dwrite, 13.0 * dpi)?;
-
-    let label = make(w!("Microsoft YaHei UI"), 11.5 * dpi)?;
-    label.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-    label.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
-    label.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+    let icons = crate::panel_chrome::icon_format(dwrite, 13.0 * dpi)?;
 
     let glyph = make(w!("Segoe UI Emoji"), ICON * 0.5 * dpi)?;
     glyph.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
     glyph.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
 
-    Ok((brush, title, section, count, icons, label, glyph))
+    Ok((brush, title, section, count, icons, glyph))
 }
 
 /// Close through the normal animated path, including when its theme changes.
@@ -2507,10 +2779,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     if panel.closing {
                         return LRESULT(0);
                     }
-                    let elapsed = panel.anim_start.elapsed().as_secs_f32();
-                    let motion = panel.motion_at(elapsed);
                     panel
-                        .hit_cell(x, y, motion, elapsed)
+                        .hit_cell(x, y, panel.motion())
                         .map(|ci| panel.entries[panel.layout.cells[ci].entry].key.clone())
                 };
                 if let Some(key) = entry_key {
@@ -2540,19 +2810,24 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_TIMER if wparam.0 == TIMER_ICON_LOAD && !ptr.is_null() => {
                 let panel = &mut *ptr;
-                if panel.closing {
+                if panel.closing
+                    || !decode_pending_batch(
+                        panel.glass.dc(),
+                        &panel.entries,
+                        &mut panel.pending_icons,
+                    )
+                {
                     let _ = KillTimer(hwnd, TIMER_ICON_LOAD);
-                } else if !decode_pending_batch(
-                    panel.glass.dc(),
-                    &mut panel.entries,
-                    &mut panel.pending_icons,
-                ) {
-                    // Queue drained: stop ticking and show the final frame.
-                    let _ = KillTimer(hwnd, TIMER_ICON_LOAD);
+                    panel.icon_timer_armed = false;
+                }
+                if panel.update_visible_icons(hwnd) {
                     render(panel);
-                    wake_owner(panel);
-                } else {
-                    // More icons are coming — redraw what we have now.
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TIMER_ICON_REVEAL && !ptr.is_null() => {
+                let panel = &mut *ptr;
+                if panel.update_visible_icons(hwnd) {
                     render(panel);
                 }
                 LRESULT(0)
@@ -2570,31 +2845,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     return LRESULT(0);
                 };
                 panel.icon_results = None;
-                panel.extracting = false;
                 mark_failed_jobs(&panel.extraction_keys, &results);
                 panel.extraction_keys.clear();
-                let mut new_pending: Vec<usize> = Vec::new();
                 PRELOADED_ICONS.with(|cache| {
                     let mut cache = cache.borrow_mut();
-                    for (key, png) in results.iter() {
-                        cache.insert(key.clone(), png.clone());
-                    }
-                });
-                for (i, entry) in panel.entries.iter_mut().enumerate() {
-                    if let Some((_, png)) = results.iter().find(|(key, _)| *key == entry.key) {
-                        entry.preloaded_icon = Some(png.clone());
-                        if entry.icon.is_none() {
-                            new_pending.push(i);
+                    cache.extend(results);
+                    for (i, entry) in panel.entries.iter_mut().enumerate() {
+                        if entry.preloaded_icon.is_none() {
+                            entry.preloaded_icon = cache.get(&entry.key).cloned();
+                            if entry.preloaded_icon.is_some() && entry.icon.is_none() {
+                                panel.pending_icons.push(i);
+                            }
                         }
                     }
-                }
-                if !new_pending.is_empty() {
-                    panel.pending_icons.extend(new_pending);
-                    let _ = SetTimer(hwnd, TIMER_ICON_LOAD, TIMER_ICON_LOAD_MS, None);
-                    render(panel);
-                    wake_owner(panel);
-                }
+                });
                 schedule_icon_load(hwnd, panel);
+                // An unsuccessful extraction can be the last outstanding visible tile.
+                if panel.update_visible_icons(hwnd) {
+                    render(panel);
+                }
                 LRESULT(0)
             }
             WM_CHAR if !ptr.is_null() && wparam.0 >= 0x20 && wparam.0 != 0x7f => {
@@ -2657,11 +2926,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     };
                     panel.focused = Some(index);
                     let cell = &panel.layout.cells[index];
-                    if cell.rect.top < panel.scroll {
+                    let previous_scroll = panel.scroll;
+                    if cell.rect.bottom - cell.rect.top >= panel.viewport_h
+                        || cell.rect.top < panel.scroll
+                    {
                         panel.scroll = cell.rect.top;
-                    }
-                    if cell.rect.bottom > panel.scroll + panel.viewport_h {
+                    } else if cell.rect.bottom > panel.scroll + panel.viewport_h {
                         panel.scroll = (cell.rect.bottom - panel.viewport_h).min(panel.max_scroll);
+                    }
+                    if previous_scroll != panel.scroll {
+                        panel.icon_viewport_changed();
                     }
                     render(panel);
                 }
@@ -2704,6 +2978,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_DESTROY => {
                 let _ = KillTimer(hwnd, TIMER_ICON_LOAD);
+                let _ = KillTimer(hwnd, TIMER_ICON_REVEAL);
                 PANEL_HWND.store(0, Ordering::Relaxed);
                 LRESULT(0)
             }
@@ -2730,7 +3005,7 @@ mod tests {
     use super::{
         click_away_guard, content_point_from_client, fit_icon, focused_cell_for_key,
         focused_cell_key, ime_owns_key, in_rect, mul, panel_transform, push_query_utf16, rect,
-        reopen_closing_with_toggle, risen_rect, take_desktop_refresh_pending, take_reopen_guard,
+        reopen_closing_with_toggle, take_desktop_refresh_pending, take_reopen_guard,
         transform_point, transition_from, translate, PanelMotion, CLOSE_ANIM_SECS, D2D_SIZE_F,
         MAX_QUERY_CHARS, OPEN_ANIM_SECS, REOPEN_GUARD_MS,
     };
@@ -2750,6 +3025,150 @@ mod tests {
                 },
             })
             .collect()
+    }
+
+    #[test]
+    fn wrapped_app_names_fit_the_drawn_cells_at_each_scale_and_width() {
+        use super::*;
+        let names = [
+            "Steam",
+            "Visual Studio Code",
+            "Epic Games Launcher",
+            "英雄联盟 WeGame版",
+            "Microsoft Edge",
+            "Wallpaper Engine：壁纸引擎 桌面动态壁纸编辑器",
+            "ThisIsOneVeryLongUnbrokenApplicationName",
+            "Steam",
+        ];
+        let mut entries: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| Entry {
+                label: (*name).into(),
+                key: i.to_string(),
+                path: None,
+                pidl: None,
+                icon: None,
+                preloaded_icon: None,
+                glyph: "",
+                color: (0.0, 0.0, 0.0),
+                tile_height: 0.0,
+            })
+            .collect();
+        let keys: Vec<_> = entries.iter().map(|entry| entry.key.clone()).collect();
+        let sections = drawer_layout::sectionize(&keys, &Categories::default());
+        let mut cache = LabelHeights::default();
+        unsafe {
+            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            for dpi in [0.75, 1.0, 1.25, 1.5, 2.0, 2.5] {
+                let format = app_label_format(&factory, dpi).unwrap();
+                for cell_width in [CELL_W, 68.0, CELL_W] {
+                    let grid = metrics((2.0 * LPAD + cell_width) * dpi, dpi);
+                    cache
+                        .measure(&mut entries, &factory, &format, grid.cell_w, dpi)
+                        .unwrap();
+                    let layout =
+                        drawer_layout::compute(&sections, &grid, |i| entries[i].tile_height);
+                    for cell in &layout.cells {
+                        let name = &entries[cell.entry].label;
+                        let bounds = app_label_box(to_d2d(cell.rect), dpi);
+                        let text = factory
+                            .CreateTextLayout(
+                                &wide(name),
+                                &format,
+                                bounds.right - bounds.left,
+                                f32::MAX,
+                            )
+                            .unwrap();
+                        let mut measured = DWRITE_TEXT_METRICS::default();
+                        text.GetMetrics(&mut measured).unwrap();
+                        assert!(
+                            bounds.bottom - bounds.top >= measured.height,
+                            "{name} at {dpi}x"
+                        );
+                        if name == "Steam" {
+                            assert!((cell.rect.bottom - cell.rect.top - grid.cell_h).abs() < 0.01);
+                        } else if cell.entry == 5 || cell.entry == 6 {
+                            assert!(measured.lineCount >= 3, "{name}");
+                        } else {
+                            assert!(measured.lineCount >= 2, "{name}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn viewport_icons_commit_together_and_slow_shell_allows_one_preview() {
+        use super::{IconReveal, ICON_REVEAL_GRACE};
+        let start = std::time::Instant::now();
+        let mut reveal = IconReveal::default();
+        assert!(!reveal.should_present(start, true, true));
+        assert!(!reveal.should_present(start + ICON_REVEAL_GRACE / 2, true, true));
+        assert!(reveal.should_present(start + ICON_REVEAL_GRACE / 2, true, false));
+        assert!(reveal.deadline.is_none());
+
+        let mut slow = IconReveal::default();
+        assert!(!slow.should_present(start, false, true));
+        assert!(slow.deadline.is_none());
+        assert!(!slow.should_present(start, true, true));
+        assert!(slow.should_present(start + ICON_REVEAL_GRACE, true, true));
+        assert!(!slow.should_present(start + ICON_REVEAL_GRACE * 2, true, true));
+        assert!(slow.should_present(start + ICON_REVEAL_GRACE * 3, true, false));
+    }
+
+    #[test]
+    fn icon_queue_decodes_visible_tiles_in_layout_order_first() {
+        let mut layout = cells(&[3, 4, 1, 0]);
+        for (row, cell) in layout.iter_mut().enumerate() {
+            cell.rect.top = row as f32 * 60.0;
+            cell.rect.bottom = cell.rect.top + 50.0;
+        }
+        let mut pending = vec![0, 1, 2, 3, 4];
+        super::prioritize_visible_icons(&mut pending, &layout, 65.0, 95.0);
+        assert_eq!(pending.pop(), Some(4));
+        assert_eq!(pending.pop(), Some(1));
+        pending.sort_unstable();
+        assert_eq!(pending, [0, 2, 3]);
+    }
+
+    #[test]
+    fn extraction_serves_visible_batches_before_offscreen_and_skips_completed_attempts() {
+        let mut entries: Vec<_> = (0..12)
+            .map(|i| Entry {
+                key: format!("batch-test-{i}"),
+                label: String::new(),
+                tile_height: 0.0,
+                path: Some(format!("app{i}.exe")),
+                pidl: None,
+                icon: None,
+                preloaded_icon: None,
+                glyph: "",
+                color: (0.0, 0.0, 0.0),
+            })
+            .collect();
+        let layout = cells(&[11, 7, 6, 0, 3, 4, 8]);
+        let jobs = |entries: &[Entry]| super::missing_extraction_jobs(entries, &layout, 0.0, 100.0);
+        let first = jobs(&entries);
+        let first_keys: Vec<_> = first.into_iter().map(|(key, _)| key).collect();
+        assert_eq!(
+            first_keys,
+            [11, 7, 6, 0, 3, 4].map(|i| format!("batch-test-{i}"))
+        );
+        // One tile failed and the other five now have BMPs. Neither should be extracted again.
+        super::mark_failed_jobs(&first_keys[..1], &[]);
+        for i in [7, 6, 0, 3, 4] {
+            entries[i].preloaded_icon = Some("ready.bmp".into());
+        }
+        assert_eq!(jobs(&entries), [("batch-test-8".into(), "app8.exe".into())]);
+        entries[8].preloaded_icon = Some("ready.bmp".into());
+        let remaining: Vec<_> = jobs(&entries).into_iter().map(|(key, _)| key).collect();
+        assert_eq!(
+            remaining,
+            [1, 2, 5, 9, 10].map(|i| format!("batch-test-{i}"))
+        );
+        super::FAILED_EXTRACT.with(|failed| failed.borrow_mut().remove("batch-test-11"));
     }
 
     #[test]
@@ -2825,6 +3244,7 @@ mod tests {
     fn menu_target_and_launch_snapshot_survive_reordered_or_removed_entries() {
         let entry = |key: &str| Entry {
             label: key.into(),
+            tile_height: 0.0,
             key: key.into(),
             path: Some(format!(r"C:\{key}.exe")),
             pidl: None,
@@ -2870,6 +3290,7 @@ mod tests {
 
         let item = Entry {
             label: "Terminal".into(),
+            tile_height: 0.0,
             key: "terminal".into(),
             path: None,
             pidl: None,
@@ -3058,15 +3479,27 @@ mod tests {
     }
 
     #[test]
-    fn row_rise_hit_rect_matches_the_rendered_rect() {
-        let static_rect = rect(10.0, 100.0, 60.0, 140.0);
-        let animated_rect = risen_rect(static_rect, 0.5, 18.0);
-        assert_eq!((animated_rect.top, animated_rect.bottom), (109.0, 149.0));
-
-        assert!(in_rect(&static_rect, 20.0, 105.0));
-        assert!(!in_rect(&animated_rect, 20.0, 105.0));
-        assert!(!in_rect(&static_rect, 20.0, 145.0));
-        assert!(in_rect(&animated_rect, 20.0, 145.0));
+    fn scrolled_header_actions_share_the_grid_transform_during_open_and_close() {
+        let (rename, delete) = super::header_action_rects(rect(12.0, 120.0, 300.0, 150.0), 1.0);
+        let grid_top = 72.0;
+        let viewport_h = 240.0;
+        let scroll = 90.0;
+        for motion in [
+            transition_from(PanelMotion::HIDDEN, false, OPEN_ANIM_SECS * 0.1),
+            transition_from(PanelMotion::VISIBLE, true, CLOSE_ANIM_SECS * 0.6),
+        ] {
+            let base = panel_transform(motion, 70.0, 420.0, 1.0);
+            let drawing = mul(translate(0.0, grid_top - scroll), base);
+            for (button, other) in [(rename, delete), (delete, rename)] {
+                let client = transform_point(drawing, button.left + 1.0, button.top + 1.0);
+                let hit = content_point_from_client(
+                    base, grid_top, viewport_h, scroll, client.0, client.1,
+                )
+                .unwrap();
+                assert!(in_rect(&button, hit.0, hit.1));
+                assert!(!in_rect(&other, hit.0, hit.1));
+            }
+        }
     }
 
     #[test]
