@@ -119,13 +119,11 @@ unsafe fn exe_path_for_window_cached(
 pub fn group_by_application(running: &[RunningWindow]) -> Vec<RunningGroup> {
     let mut groups: Vec<RunningGroup> = Vec::new();
     for window in running {
-        let key = window.app_id.clone().unwrap_or_else(|| {
-            window
-                .exe_path
-                .as_deref()
-                .map(normalize_app_key)
-                .unwrap_or_else(|| format!("hwnd:{}", window.hwnd))
-        });
+        let key = crate::app_identity::application_key(
+            window.exe_path.as_deref(),
+            window.app_id.as_deref(),
+        )
+        .unwrap_or_else(|| format!("hwnd:{}", window.hwnd));
         if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
             group.windows.push(window.clone());
             continue;
@@ -135,7 +133,13 @@ pub fn group_by_application(running: &[RunningWindow]) -> Vec<RunningGroup> {
             .exe_path
             .as_deref()
             .map(app_label_from_path)
-            .unwrap_or_else(|| window.title.clone());
+            .unwrap_or_else(|| {
+                if key == crate::app_identity::CODEX_APP_KEY {
+                    "ChatGPT".to_string()
+                } else {
+                    window.title.clone()
+                }
+            });
         groups.push(RunningGroup {
             key,
             label,
@@ -149,10 +153,6 @@ pub fn group_by_application(running: &[RunningWindow]) -> Vec<RunningGroup> {
     }
     groups.sort_by_key(|group| group.windows.first().map(|window| window.hwnd).unwrap_or(0));
     groups
-}
-
-fn normalize_app_key(path: &str) -> String {
-    crate::app_identity::normalize(path)
 }
 
 fn app_label_from_path(path: &str) -> String {

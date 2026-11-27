@@ -134,7 +134,8 @@ fn repair_spec_field(field: &mut Option<String>) -> bool {
     let Some(value) = field.as_deref() else {
         return false;
     };
-    if Path::new(value).exists() {
+    if value.eq_ignore_ascii_case(crate::app_identity::CODEX_APP_ENTRY) || Path::new(value).exists()
+    {
         return false;
     }
     let Some(repaired) = repair_missing_path(Path::new(value)) else {
@@ -315,6 +316,16 @@ fn add_item_with_agent_at(
     item_path_value: &Path,
     agent_id: Option<&str>,
 ) -> io::Result<bool> {
+    if !item_path_value
+        .to_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case(crate::app_identity::CODEX_APP_ENTRY))
+        && !item_path_value.exists()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("path does not exist: {}", item_path_value.display()),
+        ));
+    }
     // A missing config just means "no items yet". Any other read error — invalid
     // UTF-8, permission denied, transient I/O — must NOT fall back to a default
     // header, or the atomic write below would replace the user's unreadable file
@@ -565,24 +576,11 @@ fn write_spec(out: &mut String, spec: &ItemSpec) {
 
 /// Append a new `[[item]]` to the config file (creating it with a header if needed).
 pub fn add_item(label: &str, item_path_value: &str) -> io::Result<bool> {
-    if !Path::new(item_path_value).exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("path does not exist: {item_path_value}"),
-        ));
-    }
     add_item_at(&config_path(), label, Path::new(item_path_value))
 }
 
 /// Append a new Agent `[[item]]` (`kind = "agent"`) to the config file.
-#[allow(dead_code)]
 pub fn add_agent_item(label: &str, item_path_value: &str, agent_id: &str) -> io::Result<bool> {
-    if !Path::new(item_path_value).exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("path does not exist: {item_path_value}"),
-        ));
-    }
     add_item_with_agent_at(
         &config_path(),
         label,
@@ -715,7 +713,9 @@ mod tests {
         let original = [0xFFu8, 0xFE, 0x00, 0x41, 0x00, 0x42];
         fs::write(&path, original).unwrap();
 
-        let result = add_item_at(&path, "App", Path::new(r"C:\app.exe"));
+        let app = dir.join("app.exe");
+        fs::write(&app, []).unwrap();
+        let result = add_item_at(&path, "App", &app);
 
         assert!(result.is_err(), "adding to an unreadable config must fail");
         assert_eq!(
@@ -732,12 +732,14 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("featherdock.toml");
 
-        let result = add_item_at(&path, "My App", Path::new(r"C:\app.exe"));
+        let app = dir.join("app.exe");
+        fs::write(&app, []).unwrap();
+        let result = add_item_at(&path, "My App", &app);
 
         assert!(matches!(result, Ok(true)));
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("label = \"My App\""));
-        assert!(text.contains("path = \"C:\\\\app.exe\""));
+        assert_eq!(parse(&text).items[0].path.as_deref(), app.to_str());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -797,6 +799,27 @@ path = "C:\\Tools\\app.exe"
         let text = fs::read_to_string(&config).unwrap();
         assert!(text.contains("path = "));
         assert_eq!(parse(&text).items.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn packaged_chatgpt_pin_round_trips_without_a_filesystem_target() {
+        let dir = temp_dir("chatgpt");
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("pins.toml");
+        let target = crate::app_identity::CODEX_APP_ENTRY;
+        let add = || add_item_with_agent_at(&config, "ChatGPT", Path::new(target), Some("codex"));
+        assert!(add().unwrap());
+        assert!(!add().unwrap());
+        let saved = load_with_maintenance_from(&dir.join("legacy"), &config)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.items.len(), 1);
+        assert_eq!(saved.items[0].label.as_deref(), Some("ChatGPT"));
+        assert_eq!(saved.items[0].path.as_deref(), Some(target));
+        assert_eq!(saved.items[0].agent.as_deref(), Some("codex"));
+        assert!(remove_item_at(&config, target).unwrap());
+        assert!(load_from(&config).unwrap().unwrap().items.is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -996,6 +1019,7 @@ agent = "codex"
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("items.toml");
         let exe = dir.join("Codex.exe");
+        fs::write(&exe, []).unwrap();
         assert!(add_item_with_agent_at(&path, "Codex", &exe, Some("codex")).unwrap());
         let saved = parse(&fs::read_to_string(&path).unwrap());
         assert_eq!(saved.items.len(), 1);

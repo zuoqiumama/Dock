@@ -2049,7 +2049,7 @@ unsafe fn open_content(path: &str) -> Result<()> {
         Ok(()) => Ok(()),
         Err(error) => {
             if let Some(repaired) = config::repair_launch_path(path) {
-                open_content_raw(&repaired)
+                open_content_raw(system_launcher_for_path(&repaired).unwrap_or(&repaired))
             } else {
                 Err(error)
             }
@@ -2058,14 +2058,8 @@ unsafe fn open_content(path: &str) -> Result<()> {
 }
 
 fn system_launcher_for_path(path: &str) -> Option<&'static str> {
-    let normalized = path.replace('/', "\\").to_ascii_lowercase();
-    if normalized.contains("\\windowsapps\\openai.codex_")
-        && normalized.ends_with("\\app\\codex.exe")
-    {
-        Some("shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App")
-    } else {
-        None
-    }
+    (app_identity::normalize(path) == app_identity::CODEX_APP_KEY)
+        .then_some(app_identity::CODEX_APP_ENTRY)
 }
 
 unsafe fn open_content_raw(path: &str) -> Result<()> {
@@ -2317,11 +2311,7 @@ unsafe fn show_agent_menu(owner: HWND, app: &mut App, item_index: usize) {
             append_item(menu, ID_WIN_CLOSE, "关闭全部窗口");
         }
     }
-    if item.role == dock::ItemRole::Pinned && item.path.is_some() {
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_item(menu, ID_PIN_LOCATION, "打开文件所在位置");
-        append_item(menu, ID_PIN_REMOVE, "从 Dock 移除");
-    }
+    append_agent_pin_actions(menu, item.role, item.path.as_deref());
     let _ = SetForegroundWindow(owner);
     let menu_style = menu_style::style(menu, app.dock.theme, owner);
     let cmd = TrackPopupMenu(
@@ -2355,6 +2345,11 @@ unsafe fn show_agent_menu(owner: HWND, app: &mut App, item_index: usize) {
         }
         ID_AGENT_CLEAR_DONE => {
             dismiss_done_agent_batch(owner, app, done_targets);
+        }
+        ID_WIN_PIN => {
+            if let Some(path) = item.path.as_deref() {
+                pin_application(owner, app, &item.label, path, Some(&agent.agent_id));
+            }
         }
         ID_WIN_CLOSE => windows.iter().for_each(|&w| windows_list::close_window(w)),
         ID_WIN_MINIMIZE => {
@@ -2394,7 +2389,13 @@ unsafe fn show_agent_menu(owner: HWND, app: &mut App, item_index: usize) {
 /// Right-click on a running window: window actions, plus pinning it to the dock.
 /// `windows` are all open windows in this slot's app group (a running icon can stand
 /// for several windows); per-window closing is also available from the hover preview.
-unsafe fn show_window_menu(owner: HWND, app: &mut App, windows: &[isize]) {
+unsafe fn show_window_menu(
+    owner: HWND,
+    app: &mut App,
+    windows: &[isize],
+    label: &str,
+    launch_path: Option<String>,
+) {
     let Some(&primary) = windows.first() else {
         return;
     };
@@ -2431,22 +2432,59 @@ unsafe fn show_window_menu(owner: HWND, app: &mut App, windows: &[isize]) {
         ID_WIN_CLOSE => windows.iter().for_each(|&w| windows_list::close_window(w)),
         ID_WIN_MINIMIZE => windows_list::minimize_window(primary),
         ID_WIN_MAXIMIZE => windows_list::toggle_maximize(primary),
-        ID_WIN_PIN => pin_running_window(owner, app, primary),
+        ID_WIN_PIN => {
+            let path = launch_path.or_else(|| windows_list::process_exe_path_for_window(primary));
+            if let Some(path) = path {
+                pin_application(owner, app, label, &path, None);
+            } else {
+                show_error(
+                    owner,
+                    "固定运行程序失败",
+                    Error::new(E_FAIL, "无法读取此窗口的程序路径"),
+                );
+            }
+        }
         _ => {}
     }
 }
 
-unsafe fn pin_running_window(owner: HWND, app: &mut App, target: isize) {
-    let Some(path) = windows_list::process_exe_path_for_window(target) else {
-        show_error(
+unsafe fn append_agent_pin_actions(menu: HMENU, role: dock::ItemRole, path: Option<&str>) {
+    let Some(path) = path else { return };
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    match role {
+        dock::ItemRole::Running => append_item(menu, ID_WIN_PIN, "固定在 Dock"),
+        dock::ItemRole::Pinned => {
+            if !path.eq_ignore_ascii_case(app_identity::CODEX_APP_ENTRY) {
+                append_item(menu, ID_PIN_LOCATION, "打开文件所在位置");
+            }
+            append_item(menu, ID_PIN_REMOVE, "从 Dock 移除");
+        }
+        _ => {}
+    }
+}
+
+unsafe fn pin_application(
+    owner: HWND,
+    app: &mut App,
+    label: &str,
+    path: &str,
+    agent: Option<&str>,
+) {
+    let result = match agent {
+        Some(agent) => config::add_agent_item(label, path, agent),
+        None => config::add_item(label, path),
+    };
+    match result {
+        Ok(_) => {
+            if let Err(error) = reload_app(owner, app) {
+                show_error(owner, "固定后刷新失败", error);
+            }
+        }
+        Err(error) => show_error(
             owner,
             "固定运行程序失败",
-            Error::new(E_FAIL, "无法读取此窗口的程序路径"),
-        );
-        return;
-    };
-    if let Err(error) = add_content(owner, app, &path) {
-        show_error(owner, "固定运行程序失败", error);
+            io_error("保存 Dock 内容失败", error),
+        ),
     }
 }
 
@@ -2466,7 +2504,9 @@ unsafe fn show_pinned_menu(owner: HWND, app: &mut App, path: &str, windows: &[is
             "打开新实例"
         },
     );
-    append_item(menu, ID_PIN_LOCATION, "打开文件所在位置");
+    if !path.eq_ignore_ascii_case(app_identity::CODEX_APP_ENTRY) {
+        append_item(menu, ID_PIN_LOCATION, "打开文件所在位置");
+    }
     if !windows.is_empty() {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         if windows.len() == 1 {
@@ -4250,7 +4290,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         app.dock.items[i].windows.iter().map(|w| w.hwnd).collect();
                     match role {
                         dock::ItemRole::Running => {
-                            show_window_menu(hwnd, app, &windows);
+                            let label = app.dock.items[i].label.clone();
+                            show_window_menu(hwnd, app, &windows, &label, path);
                         }
                         dock::ItemRole::Pinned => {
                             if let Some(path) = path {
@@ -5129,6 +5170,95 @@ mod tests {
             ),
             None
         );
+        assert_eq!(
+            system_launcher_for_path(
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1103.3517.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe"
+            ),
+            Some(app_identity::CODEX_APP_ENTRY)
+        );
+        assert_eq!(system_launcher_for_path(r"C:\Tools\ChatGPT.exe"), None);
+        assert_eq!(
+            system_launcher_for_path(
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0.0_x64__other\app\ChatGPT.exe"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn agent_menu_switches_from_pin_to_remove_only_with_a_launch_target() {
+        use dock::ItemRole::{Pinned, Running};
+        let entry = Some(app_identity::CODEX_APP_ENTRY);
+        for (role, path, pin, remove, location) in [
+            (Running, entry, true, false, false),
+            (Running, None, false, false, false),
+            (Pinned, entry, false, true, false),
+            (Pinned, Some(r"C:\Tools\dsh.exe"), false, true, true),
+        ] {
+            unsafe {
+                let menu = CreatePopupMenu().unwrap();
+                append_agent_pin_actions(menu, role, path);
+                for (id, offered) in [
+                    (ID_WIN_PIN, pin),
+                    (ID_PIN_REMOVE, remove),
+                    (ID_PIN_LOCATION, location),
+                ] {
+                    assert_eq!(
+                        GetMenuState(menu, id as u32, MF_BYCOMMAND) != u32::MAX,
+                        offered
+                    );
+                }
+                DestroyMenu(menu).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn chatgpt_pin_uses_the_registered_app_with_and_without_the_agent_zone() {
+        let exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1103.3517.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+        let mut window = running_window(47, "Private conversation", exe);
+        window.app_id = Some("aumid:com.openai.codex".into());
+        let mut second = window.clone();
+        second.hwnd = 48;
+        second.exe_path = None;
+        second.app_id = Some(app_identity::CODEX_APP_KEY.into());
+        let running = [window, second];
+        let registry = agent_state::AgentRegistry::default();
+        for enabled in [true, false] {
+            let settings = settings::Settings {
+                agent_zone_enabled: enabled,
+                ..Default::default()
+            };
+            let row = compose_items_with_pinned(vec![], &running, &settings, &registry);
+            let slot = row
+                .iter()
+                .find(|i| i.role == dock::ItemRole::Running)
+                .unwrap();
+            assert_eq!(slot.path.as_deref(), Some(app_identity::CODEX_APP_ENTRY));
+            assert_eq!(slot.label, "ChatGPT");
+            assert_eq!(slot.is_agent(), enabled);
+            for windows in [&running[..], &[]] {
+                let row = compose_items_with_pinned(
+                    apps::from_config(&[config::ItemSpec {
+                        label: Some(slot.label.clone()),
+                        path: slot.path.clone(),
+                        ..Default::default()
+                    }]),
+                    windows,
+                    &settings,
+                    &registry,
+                );
+                let mut apps = row
+                    .iter()
+                    .filter(|i| matches!(i.role, dock::ItemRole::Running | dock::ItemRole::Pinned));
+                let slot = apps.next().unwrap();
+                assert!(apps.next().is_none());
+                assert!(slot.role == dock::ItemRole::Pinned);
+                assert_eq!(slot.kind, content::ContentKind::Application);
+                assert_eq!(slot.windows.len(), windows.len());
+                assert_eq!(slot.is_agent(), enabled);
+            }
+        }
     }
 
     #[test]

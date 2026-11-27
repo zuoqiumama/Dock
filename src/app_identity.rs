@@ -17,6 +17,10 @@ const APP_ID: PROPERTYKEY = PROPERTYKEY {
 };
 static LINKS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
+pub const CODEX_APP_ENTRY: &str = r"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App";
+pub const CODEX_APP_KEY: &str = "aumid:openai.codex_2p2nqsd0c76g0!app";
+const CODEX_DESKTOP_KEY: &str = "aumid:com.openai.codex";
+
 fn normalize_source(path: &str) -> String {
     path.trim()
         .trim_matches('"')
@@ -30,16 +34,37 @@ pub fn command_action_id(path: &str) -> String {
 
 pub fn normalize(path: &str) -> String {
     let path = normalize_source(path);
+    if path.eq_ignore_ascii_case(CODEX_APP_ENTRY) {
+        return CODEX_APP_KEY.to_string();
+    }
     // Package updates change version/architecture, but retain name + publisher.
     if let Some((_, suffix)) = path.split_once("\\windowsapps\\") {
         if let Some((package, relative)) = suffix.split_once('\\') {
             let parts: Vec<&str> = package.split('_').collect();
             if parts.len() >= 5 {
-                return format!("appx:{}_{}\\{}", parts[0], parts[parts.len() - 1], relative);
+                let family = format!("{}_{}", parts[0], parts[parts.len() - 1]);
+                if family == "openai.codex_2p2nqsd0c76g0"
+                    && matches!(relative, r"app\chatgpt.exe" | r"app\codex.exe")
+                {
+                    return CODEX_APP_KEY.to_string();
+                }
+                return format!("appx:{family}\\{relative}");
             }
         }
     }
     path
+}
+
+// The packaged desktop app also sets Electron's explicit AppUserModelID.
+// An unpackaged executable with that ID keeps its own launch path.
+pub fn application_key(exe: Option<&str>, app_id: Option<&str>) -> Option<String> {
+    match app_id {
+        Some(CODEX_DESKTOP_KEY) if exe.is_none_or(|path| normalize(path) == CODEX_APP_KEY) => {
+            Some(CODEX_APP_KEY.to_string())
+        }
+        Some(id) => Some(id.to_string()),
+        None => exe.map(normalize),
+    }
 }
 
 fn expand_environment_strings(path: &str) -> String {
@@ -58,10 +83,6 @@ fn expand_environment_strings(path: &str) -> String {
         let end = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
         String::from_utf16_lossy(&buffer[..end])
     }
-}
-
-fn normalize_raw_path(path: &str) -> String {
-    normalize(&expand_environment_strings(path))
 }
 
 pub fn cached_launch_key(path: &str) -> String {
@@ -97,16 +118,24 @@ pub unsafe fn resolve_launch_key(path: &str) -> String {
         let persist: IPersistFile = link.cast().ok()?;
         let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
         persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
-        if let Ok(store) = link.cast::<IPropertyStore>() {
-            if let Some(id) = store_id(&store) {
-                return Some(id);
-            }
+        let id = link
+            .cast::<IPropertyStore>()
+            .ok()
+            .and_then(|store| store_id(&store));
+        if id.as_deref().is_some_and(|id| id != CODEX_DESKTOP_KEY) {
+            return id;
         }
         let mut buffer = [0u16; 32768];
-        link.GetPath(&mut buffer, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
-            .ok()?;
+        if link
+            .GetPath(&mut buffer, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .is_err()
+        {
+            return id;
+        }
         let end = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
-        (end > 0).then(|| normalize_raw_path(&String::from_utf16_lossy(&buffer[..end])))
+        let target = (end > 0)
+            .then(|| expand_environment_strings(&String::from_utf16_lossy(&buffer[..end])));
+        application_key(target.as_deref(), id.as_deref())
     })()
     .unwrap_or_else(|| original.clone());
     let mut cache = LINKS
@@ -153,7 +182,7 @@ mod tests {
     fn raw_paths_expand_environment_before_normalization() {
         let root = std::env::var("SystemRoot").unwrap();
         assert_eq!(
-            normalize_raw_path("%SystemRoot%/System32"),
+            normalize(&expand_environment_strings("%SystemRoot%/System32")),
             normalize(&format!("{root}\\System32"))
         );
     }

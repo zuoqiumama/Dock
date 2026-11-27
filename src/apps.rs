@@ -116,6 +116,9 @@ pub fn agent_divider_item() -> DockItem {
 }
 
 fn running_group_launch_path(group: &crate::windows_list::RunningGroup) -> Option<String> {
+    if group.key == crate::app_identity::CODEX_APP_KEY {
+        return Some(crate::app_identity::CODEX_APP_ENTRY.to_string());
+    }
     let first = group.windows.first()?.exe_path.clone()?;
     let key = crate::app_identity::normalize(&first);
     group

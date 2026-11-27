@@ -112,7 +112,7 @@ impl IconLoader {
 }
 
 pub unsafe fn source_icon(path: &str, size: u32) -> Option<OwnedIcon> {
-    if path.starts_with("::{") {
+    if path.starts_with("::{") || path.eq_ignore_ascii_case(crate::app_identity::CODEX_APP_ENTRY) {
         let name: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
         let mut pidl = std::ptr::null_mut();
         if windows::Win32::UI::Shell::SHParseDisplayName(

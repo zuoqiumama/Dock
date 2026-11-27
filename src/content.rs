@@ -10,6 +10,12 @@ pub enum ContentKind {
 }
 
 pub fn classify_path(path: &Path) -> ContentKind {
+    if path
+        .to_str()
+        .is_some_and(|value| value.eq_ignore_ascii_case(crate::app_identity::CODEX_APP_ENTRY))
+    {
+        return ContentKind::Application;
+    }
     if path.is_dir() {
         return ContentKind::Folder;
     }

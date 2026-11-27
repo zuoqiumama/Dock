@@ -1828,6 +1828,11 @@ pub fn infer_agent_id_for_spec(spec: &ItemSpec, resolved_path: Option<&str>) -> 
     if explicit_agent.is_some() {
         return explicit_agent;
     }
+    if resolved_path.is_some_and(|path| {
+        crate::app_identity::cached_launch_key(path) == crate::app_identity::CODEX_APP_KEY
+    }) {
+        return Some("codex".to_string());
+    }
     if explicit_kind {
         if let Some(inferred) =
             infer_agent_from_exe_or_aumid(resolved_path.or(spec.path.as_deref()), None)
