@@ -193,7 +193,7 @@ impl MaterialBrushes {
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            11.0,
+            crate::panel_chrome::FONT_CAPTION,
             windows::core::w!(""),
         )?;
         badge.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;

@@ -20,9 +20,9 @@ FeatherDock 是 Windows 10+ 的**超轻量原生任务栏 / Dock**，也是 Agen
 - 默认保持安静和精简；详情按需展开，复杂任务回到原 Agent 宿主处理。后续功能必须减少窗口切换，而不是制造新的信息负担。
 - Rust + Win32 + DirectComposition + Direct2D + D3D11；不引入 Electron、WebView 或常驻后台扫描服务。
 - 静止时事件驱动，不用轮询制造动画、窗口状态或任务状态；弹层关闭后停止非必要工作。
-- 保留「折纸收纳」品牌资源与「暖瓷玻璃」默认主题。配置键继续使用 `theme = "glass"` 与 `dock_style = "pill"`，其余 `theme`（`compact`、`solid`、`macos`、`contrast`）与解耦形态 `dock_style`（`hairline`、`islands`、`shelf`、`tiles`、`fluent`）不得失效。
-- 原生菜单、输入框和设置窗口优先保证可读性与键盘行为，不为透明效果牺牲对比度。
-- 程序抽屉和控制中心使用随主题变化的实底卡片。抽屉保持搜索与新建分类入口可见，滚动只影响应用列表。控制中心五个内页统一左上返回、分组和选中标记，首页设备状态来自打开与操作时的系统快照。
+- 保留「折纸收纳」品牌资源与「暖瓷玻璃」默认主题。配置键继续使用 `theme = "glass"` 与 `dock_style = "pill"`，其余 `theme`（`compact`、`solid`、`macos`、`macos-dark`、`contrast`）与解耦形态 `dock_style`（`hairline`、`islands`、`shelf`、`tiles`、`fluent`）不得失效。
+- 原生菜单、输入框和设置窗口优先保证可读性与键盘行为，不为透明效果牺牲对比度；非 `contrast`/高对比模式下统一使用主题适配的圆角自绘菜单（`src/menu_style.rs`），设置页采用 GPU 合成左右分栏卡片窗口（`src/settings_window.rs`）。
+- 程序抽屉和控制中心使用随主题与 `HostBackdrop` 能力适配的玻璃/实底卡片（通过 `src/panel_chrome.rs` 与 `PanelPalette` 统一材质、阴影和控件规格）。抽屉保持搜索与新建分类入口可见，滚动只影响应用列表。控制中心首页采用两栏 Bento 布局并在底部收纳电源/时钟/设置入口，五个内页统一左上返回、分组和选中标记，首页设备状态来自打开与操作时的系统快照。
 - 从 Dock 打开程序抽屉或控制中心时，整张卡片从对应按钮上方沿应用还原的 320 毫秒 Genie 曲线展开。再次点击按钮时，卡片用 130 毫秒收回原处；收起中再次点击则从当前画面重新展开。动画中按已呈现的画面命中控件；关闭 `launch_animation` 或启用「减少动画」时直接显示或关闭。
 - 抽屉打开时，所有可见图块随面板一起出现。图标可在后台分批准备，正常情况下首屏一次呈现。Shell 响应慢时优先保持抽屉可操作，并保留失败图标的占位。
 - 程序抽屉按当前列宽和字体缩放完整换行显示应用名。每行仅在名称需要时加高，分类拖放与键盘滚动使用实际图块边界。
@@ -45,8 +45,9 @@ FeatherDock 是 Windows 10+ 的**超轻量原生任务栏 / Dock**，也是 Agen
 - Agent 空闲历史时间窗（`agent_history_minutes` 默认 30 分钟，五档设置）与稳定状态文案（`running`/`question`/`error`/`done`/`idle`）。
 - Agent 注意力与快捷操作第一批：命令面板搜索 Track B 会话、空查询跨 Agent 待办队列与「处理下一个待办」、会话右键跳转/已知/清除/目录操作，以及 Agent 右键「全部已知」「清除已完成」。
 - 隐身态边缘微光（`Waiting > Error > Running`）、Track B Running 自动防休眠与控制中心切换、Control 按钮悬停滚轮调音量、中键启动新实例、DWM 预览缩略图中键关闭并原位刷新、左键点击前台单窗最小化/还原，以及会话卡 `[项目名]` 前缀。
-- Spotlight 玻璃化命令面板（`HostBackdrop` 居中圆角玻璃悬浮窗、保留原生 `EDIT` 确保中文 IME、异步隔离图标与分类标签、内置纯内存表达式计算器）。
-- 控制中心高频补齐（屏幕亮度滑块、SMTC 媒体播放卡片、系统浅/深色一键切换、一键「勿扰」开关）与零轮询隐形系统微提示（麦克风/摄像头 `RegNotifyChangeKeyValue`、未充电低电量 `WM_POWERBROADCAST`、网络断开 `NotifyIpInterfaceChange`）。
+- Spotlight 玻璃化命令面板（`HostBackdrop` 居中圆角玻璃悬浮窗、macOS Apple Blue 选中胶囊与条数徽章、保留原生 `EDIT` 确保中文 IME、异步隔离图标与分类标签、内置纯内存表达式计算器）。
+- 控制中心 macOS Bento 网格重构与高频补齐（屏幕亮度滑块、SMTC 媒体播放卡片、系统浅/深色一键切换、桌面图标清洁开关、一键「勿扰」、Wi-Fi 当前 SSID 摘要、系统麦克风静音、截图/投影快捷瓷贴、电源页锁屏与关屏）及零轮询隐形系统微提示（麦克风/摄像头 `RegNotifyChangeKeyValue`、未充电低电量 `WM_POWERBROADCAST`、网络断开 `NotifyIpInterfaceChange`）。
+- 通用亮/暗主题 macOS 风格圆角右键菜单（`src/menu_style.rs`，保留 `contrast`/系统高对比原生绘制）与 GPU 合成五标签系统设置窗口（`src/settings_window.rs`，含外观可视化选卡与内置布局预览/保存/取消）。
 - DSH 原生生命周期适配器：独立 Host 插件直接订阅 `session/event`（含内部子 Agent 向顶层主会话聚合），真实 Running 已在本机实测；Antigravity/Codex 仍保留在待接入清单。
 
 「全部应用」「完整 UIA provider」「每屏独立 Dock」仍属于后续或暂不扩张项，不要误写为现有能力。
@@ -148,7 +149,7 @@ Waiting > Error > Running > Done > Idle
 1. **第一档：Dock 本体 macOS 质感与原生动效。**
    - **`macOS` 主题真玻璃与深浅双色**：`ThemePreset::Macos` 在 `Pill` 形态下开启 Windows 11 `HostBackdrop` 真背景模糊，新增深色 macOS 玻璃配色并在 `follow_system = true` 时自动适配系统浅/深色，保留 `glass` 默认暖瓷玻璃与其余预设兼容。
    - **可选 Squircle 统一图标底板（`uniform_icon_tiles`）**：为应用/快捷方式/文件图标提供可选的 macOS 连续圆角方砖底衬与柔和投影，解决 Windows 图标形状不一的问题。
-   - **右侧独立「废纸篓 / 回收站」槽位（`trash_enabled`）**：位于 Dock 尾部控制区旁，通过 `SHQueryRecycleBinW` + Shell 通知切换空/满状态（零轮询），支持拖放文件移入回收站、左键打开回收站、右键「清空废纸篓」。
+   - **右侧独立「废纸篓 / 回收站」槽位（`trash_enabled`）**：位于 Dock 尾部控制区旁，通过 `SHQueryRecycleBinW` + Shell 通知切换空/满状态（零轮询），支持拖放文件移入回收站、左键打开回收站、右键「清空废纸篓」，并在左键启动、已有回收站 Explorer 窗口绑定（含中英文及 Win11 标签页）和 Genie 最小化/还原/反向打断上与常规应用统一动画路径。
    - **Dock 启动弹跳与 Genie 最小化 / 还原动画（`launch_animation`）**：冷启动应用时沿用 macOS 物理抛物线持续弹跳（窗口出现后平稳落回基线，不闪烁占位假卡片）；已打开的后台窗口直接瞬间激活；最小化或从最小化还原时，通过 `PrintWindow`（`PW_RENDERFULLCONTENT`）+ 屏幕 `BitBlt` 回退捕获真实窗口像素并带圆角缓存（有界 LRU 缓存），在紧贴 Dock 下方的无所有者 DirectComposition + Direct2D 透明覆盖层上，将截图投影到 56 个共享边界的梯形，形成连续的 S 型 Genie 轮廓，配合 `DwmFlush()` 与作用域内 `DWMWA_TRANSITIONS_FORCEDISABLED` / 内存态 `SPI_SETANIMATION` 静默交接消除原生窗口动画碰撞与闪烁；主条点击在使用已有窗口列表或临时重新枚举窗口时遵循相同动效，按点击时的前台全屏状态与 `reduce_motion` 决定是否播放，新点击立即取消当前过渡不阻塞交互，静止零占用。
 2. **第二档：控制中心高频补齐与隐形系统微提示。**（主体代码已实现，待桌面构建与真机验收）
    - 控制中心已新增屏幕亮度滑块（打开时按需探测）、SMTC 媒体播放卡片（事件驱动、无播放自动收起）、系统浅/深色一键切换、一键「勿扰」开关（静音弹跳与边缘微光），以及零轮询的麦克风/摄像头占用（`RegNotifyChangeKeyValue`）、未充电低电量（`WM_POWERBROADCAST`）与网络断开（`NotifyIpInterfaceChange`）微状态点。
@@ -170,14 +171,17 @@ Waiting > Error > Running > Done > Idle
 | `src/main.rs` | 消息循环、窗口/DPI、弹层协调、GPU 恢复；先释放旧窗口合成目标再重建 |
 | `src/agent_state.rs` | Agent 识别、状态聚合、注意力投影、JSON、顺序、焦点、生命周期与 Tombstone |
 | `src/agent_popup.rs` | 会话卡布局、滚动、离开关闭、点击/右键与版本化会话命令 |
-| `src/command_palette.rs` | Glass `HostBackdrop` Spotlight 玻璃面板、应用图标与分类标签、Agent 会话/待办快照与计算器结果；动作只提交稳定键给主窗口重解析 |
+| `src/command_palette.rs` | Glass `HostBackdrop` Spotlight 玻璃面板、Apple Blue 选中胶囊、应用图标与分类标签、Agent 会话/待办快照与计算器结果；动作只提交稳定键给主窗口重解析 |
 | `src/calc.rs` | 零 I/O 纯内存数学表达式计算器（Spotlight 内联计算） |
-| `src/control_center.rs` | 分页控制中心、亮度/音量滑块、主题与勿扰快捷开关、SMTC 媒体卡片与隐形状态提醒 |
+| `src/panel_chrome.rs` | 跨弹层与设置窗口共享的四级分层字号规范（`FONT_TITLE` 16 / `FONT_BODY` 13 / `FONT_CAPTION` 11.5 / `FONT_MICRO` 10）、Direct2D/DirectWrite 玻璃材质、Bento 模块卡片、胶囊滑块、开关与分隔线原语 |
+| `src/menu_style.rs` | 通用亮/暗主题 macOS 圆角自绘右键菜单（Apple Blue/Red 选中胶囊、抗锯齿图标与高对比原生回退） |
+| `src/control_center.rs` | Bento 分页控制中心、亮度/音量滑块、Wi-Fi/蓝牙/输入法/连接卡、桌面与外观/勿扰/防休眠/麦静音/截图/投影快捷控制、SMTC 媒体卡片与电源内页 |
+| `src/sysctl.rs` | 系统音量、Wi-Fi 摘要与列表、蓝牙/输入法切换、麦克风静音、防休眠、锁屏、关屏、截图与投影触发 |
 | `src/brightness.rs` | 控制中心打开时按需探测 `\\.\LCD` IOCTL 与 DDC/CI 屏幕亮度并合并写入 |
 | `src/media.rs` | 事件驱动 WinRT SMTC 媒体播放状态与 WIC 封面解码（仅控制中心打开时订阅） |
 | `src/system_status.rs` | 零轮询麦克风/摄像头占用（`RegNotifyChangeKeyValue`）、网络接口通知与未充电低电量状态聚合 |
 | `src/config.rs` / `src/settings.rs` | 配置兼容；后台只读，迁移和维护写回走明确入口 |
-| `src/preferences.rs` / `src/settings_window.rs` | 布局/外观设置窗口及历史时间窗草稿的预览、取消与保存路由 |
+| `src/preferences.rs` / `src/settings_window.rs` | GPU 合成 macOS 分栏设置窗口（通用/外观/布局/常驻应用/Agent）及预览合并与消息路由 |
 | `src/dock.rs` / `src/render.rs` / `src/theme.rs` | 布局预算、命中包络、解耦形态与色板、角标跟随及溢出优先级 |
 | `src/drawer.rs` / `src/drawer_input.rs` | 抽屉交互；跨嵌套消息循环使用弱生命周期身份和拥有参数的动作 |
 | `src/graphics.rs` / `src/backdrop.rs` | GPU、图标批次、背景材质；图标 source/代际必须匹配 |

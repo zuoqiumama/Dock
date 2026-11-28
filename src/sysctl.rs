@@ -19,6 +19,7 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::NetworkManagement::WiFi::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Power::{
     GetSystemPowerStatus, SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
     EXECUTION_STATE, SYSTEM_POWER_STATUS,
@@ -32,13 +33,13 @@ use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ActivateKeyboardLayout, GetKeyboardLayout, GetKeyboardLayoutList, SendInput, HKL, INPUT,
     INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KLF_ACTIVATE,
-    KLF_SETFORPROCESS, VIRTUAL_KEY, VK_LWIN, VK_SPACE,
+    KLF_SETFORPROCESS, VIRTUAL_KEY, VK_LWIN, VK_P, VK_SPACE,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL,
-    WM_INPUTLANGCHANGEREQUEST, WM_SETTINGCHANGE,
+    WM_INPUTLANGCHANGEREQUEST, WM_SETTINGCHANGE, WM_SYSCOMMAND,
 };
 
 /// Master volume of the default playback endpoint. Held open while the panel is up
@@ -439,12 +440,56 @@ impl<T> Drop for WlanMemory<T> {
     }
 }
 
-/// Read the interface state for the Control card without starting a Wi-Fi scan.
-pub fn wifi_connected() -> Option<bool> {
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WifiSummary {
+    pub available: bool,
+    pub connected: bool,
+    pub ssid: Option<String>,
+}
+
+/// Read the interface state and current SSID for the Control Center without starting a scan.
+pub fn wifi_summary() -> WifiSummary {
     unsafe {
-        let client = open_wlan_client().ok()?;
-        let interface = first_wifi_interface(client.handle).ok()??;
-        Some(interface.isState == wlan_interface_state_connected)
+        let Ok(client) = open_wlan_client() else {
+            return WifiSummary::default();
+        };
+        let Ok(Some(interface)) = first_wifi_interface(client.handle) else {
+            return WifiSummary::default();
+        };
+        let connected = interface.isState == wlan_interface_state_connected;
+        let ssid = if connected {
+            let mut size = 0u32;
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            let code = WlanQueryInterface(
+                client.handle,
+                &interface.InterfaceGuid,
+                wlan_intf_opcode_current_connection,
+                None,
+                &mut size,
+                &mut ptr,
+                None,
+            );
+            if code == 0
+                && !ptr.is_null()
+                && size as usize >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>()
+            {
+                let _guard = WlanMemory(ptr as *mut WLAN_CONNECTION_ATTRIBUTES);
+                let name = ssid_to_string(&(*_guard.0).wlanAssociationAttributes.dot11Ssid);
+                (!name.is_empty()).then_some(name)
+            } else {
+                if !ptr.is_null() {
+                    let _ = WlanMemory(ptr);
+                }
+                None
+            }
+        } else {
+            None
+        };
+        WifiSummary {
+            available: true,
+            connected,
+            ssid,
+        }
     }
 }
 
@@ -1214,6 +1259,66 @@ unsafe fn tap_with_win(vk: VIRTUAL_KEY) {
 /// Cycle the input method / keyboard layout (Win+Space), the system shortcut.
 pub fn switch_input_method() {
     unsafe { tap_with_win(VK_SPACE) }
+}
+
+/// Query the default capture endpoint's mute state (`None` if no microphone exists).
+pub fn mic_muted() -> Option<bool> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eCapture, eConsole)
+            .ok()?;
+        let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+        Some(endpoint.GetMute().ok()?.as_bool())
+    }
+}
+
+/// Set the default capture endpoint's mute state, returning the applied state on success.
+pub fn set_mic_muted(muted: bool) -> Option<bool> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eCapture, eConsole)
+            .ok()?;
+        let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+        endpoint.SetMute(muted, std::ptr::null()).ok()?;
+        Some(muted)
+    }
+}
+
+/// Launch the Windows Screen Snipping overlay (`ms-screenclip:`).
+pub fn open_screenshot() {
+    open_uri("ms-screenclip:");
+}
+
+/// Invoke the Windows Display Projection switcher (`Win + P`).
+pub fn open_display_project() {
+    unsafe { tap_with_win(VK_P) }
+}
+
+/// Lock the Windows workstation via `LockWorkStation` in `user32.dll`.
+pub fn lock_workstation() -> bool {
+    unsafe {
+        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
+            return false;
+        };
+        type LockFn = unsafe extern "system" fn() -> BOOL;
+        let Some(proc_addr) = GetProcAddress(user32, s!("LockWorkStation")) else {
+            return false;
+        };
+        let lock: LockFn =
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, LockFn>(proc_addr);
+        lock().as_bool()
+    }
+}
+
+/// Power off monitors immediately via `SC_MONITORPOWER` (2 = power off).
+pub fn turn_off_display() {
+    unsafe {
+        let _ = PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, WPARAM(0xF170), LPARAM(2));
+    }
 }
 
 const VOLUME_STEP_PER_NOTCH: f32 = 0.04;

@@ -9,21 +9,18 @@ use std::thread::JoinHandle;
 use windows::core::{Interface, Result};
 use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSession,
-    GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 use windows::Storage::Streams::{DataReader, InputStreamOptions};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeMedianCut,
     WICDecodeMetadataCacheOnLoad, WICRect,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::Threading::{
-    CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE, WAIT_OBJECT_0,
-};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -54,7 +51,10 @@ pub enum MediaCommand {
     Previous,
 }
 
-pub fn should_show_media(title: &str, status: GlobalSystemMediaTransportControlsSessionPlaybackStatus) -> bool {
+pub fn should_show_media(
+    title: &str,
+    status: GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+) -> bool {
     !title.trim().is_empty()
         && matches!(
             status,
@@ -120,7 +120,10 @@ impl MediaController {
     }
 
     pub fn snapshot(&self) -> MediaSnapshot {
-        self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn send(&self, cmd: MediaCommand) {
@@ -216,7 +219,7 @@ fn decode_thumbnail_bytes(wic: &IWICImagingFactory, encoded: &[u8]) -> Option<Th
         let stream = wic.CreateStream().ok()?;
         stream.InitializeFromMemory(encoded).ok()?;
         let decoder = wic
-            .CreateDecoderFromStream(&stream, None, WICDecodeMetadataCacheOnLoad)
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
             .ok()?;
         let frame = decoder.GetFrame(0).ok()?;
         let (mut w, mut h) = (0u32, 0u32);
@@ -260,7 +263,9 @@ fn decode_thumbnail_bytes(wic: &IWICImagingFactory, encoded: &[u8]) -> Option<Th
     }
 }
 
-fn read_thumbnail_bytes(session_props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<Vec<u8>> {
+fn read_thumbnail_bytes(
+    session_props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+) -> Option<Vec<u8>> {
     let thumb_ref = session_props.Thumbnail().ok()?;
     let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
     let size = stream.Size().ok()?;
@@ -296,10 +301,7 @@ fn read_session(
         .GetPlaybackInfo()
         .and_then(|info| info.PlaybackStatus())
         .unwrap_or(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed);
-    let Ok(props) = session
-        .TryGetMediaPropertiesAsync()
-        .and_then(|op| op.get())
-    else {
+    let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|op| op.get()) else {
         return MediaSnapshot {
             thumb_revision: prev_rev,
             ..MediaSnapshot::default()
@@ -324,8 +326,9 @@ fn read_session(
     let (thumbnail, thumb_revision) = if same_track && prev_thumb.is_some() {
         (prev_thumb.cloned(), prev_rev)
     } else {
-        let decoded = wic
-            .and_then(|factory| read_thumbnail_bytes(&props).and_then(|b| decode_thumbnail_bytes(factory, &b)));
+        let decoded = wic.and_then(|factory| {
+            read_thumbnail_bytes(&props).and_then(|b| decode_thumbnail_bytes(factory, &b))
+        });
         let next_rev = if decoded.as_ref() != prev_thumb {
             prev_rev.wrapping_add(1)
         } else {

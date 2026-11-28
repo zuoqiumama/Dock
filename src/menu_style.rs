@@ -1,5 +1,6 @@
-//! Scoped colors for native popup menus. HMENU keeps command routing, strings,
-//! focus and accessibility; only measuring and painting are handled here.
+//! macOS-inspired native popup menus. HMENU keeps command routing, strings,
+//! focus and accessibility; measuring and owner-drawn painting provide rounded
+//! Apple Blue / Red selection pills, anti-aliased icons, and crisp dividers.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -24,14 +25,26 @@ thread_local! {
 }
 static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(0x4644_0000);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MenuIcon {
     Open,
     Pin,
     Folder,
     Remove,
+    Close,
     Back,
     Add,
+    Maximize,
+    Minimize,
+    Settings,
+    TaskManager,
+    Trash,
+    Check,
+    Copy,
+    Refresh,
+    Restore,
+    DockMode,
+    Autostart,
 }
 
 #[derive(Clone)]
@@ -41,8 +54,10 @@ struct Entry {
     kind: MENU_ITEM_TYPE,
     submenu: bool,
     icon: Option<MenuIcon>,
+    danger: bool,
     theme: ThemePreset,
     font: HFONT,
+    icon_font: HFONT,
     scale: f32,
 }
 
@@ -61,6 +76,7 @@ pub struct MenuStyleGuard {
     items: Vec<OriginalItem>,
     backgrounds: Vec<(HMENU, HBRUSH)>,
     font: HFONT,
+    icon_font: HFONT,
     background: HBRUSH,
 }
 
@@ -89,6 +105,9 @@ impl Drop for MenuStyleGuard {
             }
             if !self.font.0.is_null() {
                 let _ = DeleteObject(HGDIOBJ(self.font.0));
+            }
+            if !self.icon_font.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.icon_font.0));
             }
             if !self.background.0.is_null() {
                 let _ = DeleteObject(HGDIOBJ(self.background.0));
@@ -125,7 +144,82 @@ unsafe fn high_contrast() -> bool {
         || info.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0
 }
 
-/// Style supported light presets; system high-contrast menus remain native.
+fn infer_menu_visual(label: &str) -> (Option<MenuIcon>, bool) {
+    let clean = label.split('\t').next().unwrap_or(label).replace('&', "");
+    let is_danger = clean.contains("移除")
+        || clean.contains("关闭")
+        || clean.contains("清空废纸篓")
+        || clean.contains("退出")
+        || clean.contains("清除");
+    let icon = if clean.contains("任务管理器") {
+        Some(MenuIcon::TaskManager)
+    } else if clean.contains("文件所在位置")
+        || clean.contains("资源管理器")
+        || clean.contains("目录")
+    {
+        Some(MenuIcon::Folder)
+    } else if clean.contains("添加") || clean.contains("新建") {
+        Some(MenuIcon::Add)
+    } else if clean.contains("固定") {
+        Some(MenuIcon::Pin)
+    } else if clean.contains("最大化") {
+        Some(MenuIcon::Maximize)
+    } else if clean.contains("最小化") {
+        Some(MenuIcon::Minimize)
+    } else if clean.contains("清空废纸篓") {
+        Some(MenuIcon::Trash)
+    } else if clean.contains("关闭") || clean.contains("退出") {
+        Some(MenuIcon::Close)
+    } else if clean.contains("移除") || clean.contains("清除") {
+        Some(MenuIcon::Remove)
+    } else if clean.contains("设置") {
+        Some(MenuIcon::Settings)
+    } else if clean.contains("复制") {
+        Some(MenuIcon::Copy)
+    } else if clean.contains("知道了") || clean.contains("全部已知") {
+        Some(MenuIcon::Check)
+    } else if clean.contains("刷新") {
+        Some(MenuIcon::Refresh)
+    } else if clean.contains("恢复") {
+        Some(MenuIcon::Restore)
+    } else if clean.contains("常驻底部") {
+        Some(MenuIcon::DockMode)
+    } else if clean.contains("开机自启") {
+        Some(MenuIcon::Autostart)
+    } else if clean.contains("返回") {
+        Some(MenuIcon::Back)
+    } else if clean.contains("打开") || clean.contains("跳转") || clean.contains("激活") {
+        Some(MenuIcon::Open)
+    } else {
+        None
+    };
+    (icon, is_danger)
+}
+
+fn icon_glyph(icon: MenuIcon) -> &'static str {
+    match icon {
+        MenuIcon::Open => "\u{E8A7}",
+        MenuIcon::Pin => "\u{E718}",
+        MenuIcon::Folder => "\u{E8B7}",
+        MenuIcon::Remove => "\u{E74D}",
+        MenuIcon::Close => "\u{E711}",
+        MenuIcon::Back => "\u{E72B}",
+        MenuIcon::Add => "\u{E710}",
+        MenuIcon::Maximize => "\u{E922}",
+        MenuIcon::Minimize => "\u{E921}",
+        MenuIcon::Settings => "\u{E713}",
+        MenuIcon::TaskManager => "\u{E9D9}",
+        MenuIcon::Trash => "\u{E74D}",
+        MenuIcon::Check => "\u{E73E}",
+        MenuIcon::Copy => "\u{E8C8}",
+        MenuIcon::Refresh => "\u{E72C}",
+        MenuIcon::Restore => "\u{E777}",
+        MenuIcon::DockMode => "\u{E737}",
+        MenuIcon::Autostart => "\u{E7E8}",
+    }
+}
+
+/// Style supported light and dark presets; system high-contrast menus remain native.
 pub unsafe fn style(menu: HMENU, theme: ThemePreset, owner: HWND) -> MenuStyleGuard {
     style_with_icons(menu, theme, owner, None)
 }
@@ -146,11 +240,11 @@ unsafe fn style_with_icons(
     icons: Option<fn(u32) -> Option<MenuIcon>>,
 ) -> MenuStyleGuard {
     let mut guard = MenuStyleGuard::default();
-    if theme == ThemePreset::Contrast || (icons.is_none() && !theme.is_light()) || high_contrast() {
+    if theme == ThemePreset::Contrast || high_contrast() {
         return guard;
     }
     let scale = GetDpiForWindow(owner).max(96) as f32 / 96.0;
-    let font_size = if icons.is_some() { 14.0 } else { 13.0 };
+    let font_size = crate::panel_chrome::FONT_BODY;
     guard.font = CreateFontW(
         -(font_size * scale).round() as i32,
         0,
@@ -163,12 +257,28 @@ unsafe fn style_with_icons(
         1,
         0,
         0,
+        5, // CLEARTYPE_QUALITY
         0,
-        0,
-        w!("Segoe UI"),
+        w!("Microsoft YaHei UI"),
     );
-    guard.background = CreateSolidBrush(color(theme.surface().rgb));
-    if guard.font.0.is_null() || guard.background.0.is_null() {
+    guard.icon_font = CreateFontW(
+        -(13.0 * scale).round() as i32,
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        4, // ANTIALIASED_QUALITY
+        0,
+        crate::panel_chrome::icon_font_family(),
+    );
+    guard.background = CreateSolidBrush(color(theme.panel_palette().shell_rgb));
+    if guard.font.0.is_null() || guard.icon_font.0.is_null() || guard.background.0.is_null() {
         return guard;
     }
     collect(menu, theme, scale, icons, &mut guard, &mut HashSet::new());
@@ -216,7 +326,6 @@ unsafe fn collect(
         if !info.hSubMenu.0.is_null() {
             collect(info.hSubMenu, theme, scale, icons, guard, visited);
         }
-        // Do not take over another owner's drawing or custom bitmap semantics.
         if info.fType.0 & (MFT_OWNERDRAW.0 | MFT_BITMAP.0) != 0
             || !info.hbmpItem.0.is_null()
             || !info.hbmpChecked.0.is_null()
@@ -230,15 +339,27 @@ unsafe fn collect(
         if GetMenuItemInfoW(menu, position, true, &mut info).is_err() {
             continue;
         }
+        let text = String::from_utf16_lossy(&label[..info.cch as usize]);
+        let (icon, danger) = if let Some(icon_for) = icons {
+            let ic = icon_for(info.wID);
+            let danger = matches!(ic, Some(MenuIcon::Remove | MenuIcon::Close));
+            (ic, danger)
+        } else if info.fType.0 & MFT_SEPARATOR.0 != 0 {
+            (None, false)
+        } else {
+            infer_menu_visual(&text)
+        };
         let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         let entry = Entry {
             menu,
-            label: String::from_utf16_lossy(&label[..info.cch as usize]),
+            label: text,
             kind: info.fType,
             submenu: !info.hSubMenu.0.is_null(),
-            icon: icons.and_then(|icon_for| icon_for(info.wID)),
+            icon,
+            danger,
             theme,
             font: guard.font,
+            icon_font: guard.icon_font,
             scale,
         };
         let original = OriginalItem {
@@ -283,51 +404,30 @@ unsafe fn measure(hwnd: HWND, item: &mut MEASUREITEMSTRUCT, entry: &Entry) {
         &mut bounds,
         DT_CALCRECT | DT_SINGLELINE | DT_EXPANDTABS,
     );
-    let minimum = if entry.icon.is_some() { 190.0 } else { 1.0 };
+    let minimum = if entry.icon.is_some() { 188.0 } else { 140.0 };
     item.itemWidth =
-        (bounds.right - bounds.left + pixels(entry, 68.0)).max(pixels(entry, minimum)) as u32;
-    let padding = if entry.icon.is_some() { 12.0 } else { 16.0 };
+        (bounds.right - bounds.left + pixels(entry, 72.0)).max(pixels(entry, minimum)) as u32;
     item.itemHeight =
-        (bounds.bottom - bounds.top + pixels(entry, padding)).max(pixels(entry, 32.0)) as u32;
+        (bounds.bottom - bounds.top + pixels(entry, 14.0)).max(pixels(entry, 32.0)) as u32;
     SelectObject(dc, previous);
     ReleaseDC(hwnd, dc);
 }
 
 unsafe fn paint(item: &DRAWITEMSTRUCT, entry: &Entry) {
-    let surface = entry.theme.surface();
+    let pal = entry.theme.panel_palette();
     let disabled = item.itemState.0 & (ODS_DISABLED.0 | ODS_GRAYED.0) != 0;
     let selected = item.itemState.0 & ODS_SELECTED.0 != 0 && !disabled;
-    let rounded = entry.icon.is_some();
-    let danger = matches!(entry.icon, Some(MenuIcon::Remove));
-    let danger_rgb = if entry.theme.is_light() {
-        (0.52, 0.25, 0.20)
-    } else {
-        (1.0, 0.66, 0.60)
-    };
-    let disabled_rgb = if rounded {
-        blend(surface.rgb, surface.text_rgb, 0.55)
-    } else {
-        surface.muted_rgb
-    };
-    let selected_rgb = if danger {
-        danger_rgb
-    } else {
-        surface.accent_rgb
-    };
-    let highlight = blend(surface.rgb, selected_rgb, surface.selected_alpha);
-    let background = if selected && !rounded {
-        highlight
-    } else {
-        surface.rgb
-    };
-    let brush = CreateSolidBrush(color(background));
+    let bg_rgb = pal.shell_rgb;
+
+    let brush = CreateSolidBrush(color(bg_rgb));
     FillRect(item.hDC, &item.rcItem, brush);
     let _ = DeleteObject(HGDIOBJ(brush.0));
+
     if entry.kind.0 & MFT_SEPARATOR.0 != 0 {
         let line = CreateSolidBrush(color(blend(
-            surface.rgb,
-            surface.muted_rgb,
-            surface.divider_alpha,
+            bg_rgb,
+            pal.divider_rgb,
+            pal.divider_alpha.max(0.14),
         )));
         let middle = (item.rcItem.top + item.rcItem.bottom) / 2;
         let bounds = RECT {
@@ -340,60 +440,103 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, entry: &Entry) {
         let _ = DeleteObject(HGDIOBJ(line.0));
         return;
     }
+
     let saved = SaveDC(item.hDC);
-    if selected && rounded {
-        let brush = CreateSolidBrush(color(highlight));
-        if !brush.0.is_null() {
-            let previous_brush = SelectObject(item.hDC, HGDIOBJ(brush.0));
+    if selected {
+        let pill_rgb = if entry.danger {
+            pal.red
+        } else {
+            pal.selection_rgb
+        };
+        let pill_brush = CreateSolidBrush(color(pill_rgb));
+        if !pill_brush.0.is_null() {
+            let previous_brush = SelectObject(item.hDC, HGDIOBJ(pill_brush.0));
             let previous_pen = SelectObject(item.hDC, GetStockObject(NULL_PEN));
             let bounds = item.rcItem;
             let _ = RoundRect(
                 item.hDC,
-                bounds.left + pixels(entry, 4.0),
-                bounds.top + pixels(entry, 1.0),
-                bounds.right - pixels(entry, 4.0),
-                bounds.bottom - pixels(entry, 1.0),
-                pixels(entry, 10.0),
-                pixels(entry, 10.0),
+                bounds.left + pixels(entry, 5.0),
+                bounds.top + pixels(entry, 1.5),
+                bounds.right - pixels(entry, 5.0),
+                bounds.bottom - pixels(entry, 1.5),
+                pixels(entry, 11.0),
+                pixels(entry, 11.0),
             );
             SelectObject(item.hDC, previous_pen);
             SelectObject(item.hDC, previous_brush);
-            let _ = DeleteObject(HGDIOBJ(brush.0));
+            let _ = DeleteObject(HGDIOBJ(pill_brush.0));
         }
     }
-    SelectObject(item.hDC, HGDIOBJ(entry.font.0));
+
+    let disabled_rgb = blend(bg_rgb, pal.muted_rgb, 0.55);
+    let text_rgb = if disabled {
+        disabled_rgb
+    } else if selected {
+        pal.selection_text_rgb
+    } else if entry.danger {
+        pal.red
+    } else {
+        pal.text_rgb
+    };
+    let icon_rgb = if disabled {
+        disabled_rgb
+    } else if selected {
+        pal.selection_text_rgb
+    } else if entry.danger {
+        pal.red
+    } else {
+        pal.muted_rgb
+    };
+
     SetBkMode(item.hDC, TRANSPARENT);
-    SetTextColor(
-        item.hDC,
-        color(if disabled {
-            disabled_rgb
-        } else if danger {
-            danger_rgb
-        } else {
-            surface.text_rgb
-        }),
-    );
+
+    if let Some(icon) = entry.icon {
+        SelectObject(item.hDC, HGDIOBJ(entry.icon_font.0));
+        SetTextColor(item.hDC, color(icon_rgb));
+        let mut icon_rc = RECT {
+            left: item.rcItem.left + pixels(entry, 11.0),
+            top: item.rcItem.top,
+            right: item.rcItem.left + pixels(entry, 31.0),
+            bottom: item.rcItem.bottom,
+        };
+        let mut glyph: Vec<u16> = icon_glyph(icon).encode_utf16().collect();
+        DrawTextW(
+            item.hDC,
+            &mut glyph,
+            &mut icon_rc,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+        );
+    }
+
+    SelectObject(item.hDC, HGDIOBJ(entry.font.0));
+    SetTextColor(item.hDC, color(text_rgb));
     let mut flags = DT_SINGLELINE | DT_VCENTER;
     if item.itemState.0 & ODS_NOACCEL.0 != 0 {
         flags |= DT_HIDEPREFIX;
     }
     let (label, shortcut) = entry.label.split_once('\t').unwrap_or((&entry.label, ""));
     let mut bounds = item.rcItem;
-    bounds.left += pixels(entry, if rounded { 34.0 } else { 32.0 });
-    bounds.right -= pixels(entry, if rounded { 15.0 } else { 26.0 });
-    if let Some(icon) = entry.icon {
-        let ink = if disabled {
-            disabled_rgb
-        } else if danger {
-            danger_rgb
+    bounds.left += pixels(entry, 35.0);
+    bounds.right -= pixels(
+        entry,
+        if entry.submenu || (item.itemState.0 & ODS_CHECKED.0 != 0 && entry.icon.is_some()) {
+            28.0
         } else {
-            surface.muted_rgb
-        };
-        paint_icon(item, entry, icon, color(ink));
-    }
+            14.0
+        },
+    );
+
     let mut label: Vec<u16> = label.encode_utf16().collect();
     DrawTextW(item.hDC, &mut label, &mut bounds, flags | DT_LEFT);
     if !shortcut.is_empty() {
+        SetTextColor(
+            item.hDC,
+            color(if selected {
+                pal.selection_text_rgb
+            } else {
+                pal.muted_rgb
+            }),
+        );
         let mut shortcut: Vec<u16> = shortcut.encode_utf16().collect();
         DrawTextW(
             item.hDC,
@@ -402,6 +545,7 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, entry: &Entry) {
             flags | DT_RIGHT | DT_NOPREFIX,
         );
     }
+
     if item.itemState.0 & ODS_CHECKED.0 != 0 {
         let mut check: Vec<u16> = if entry.kind.0 & MFT_RADIOCHECK.0 != 0 {
             "●"
@@ -411,14 +555,21 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, entry: &Entry) {
         .encode_utf16()
         .collect();
         let mut check_bounds = item.rcItem;
-        if rounded {
-            check_bounds.left = bounds.right - pixels(entry, 16.0);
-            check_bounds.right = bounds.right;
-            SetTextColor(item.hDC, color(surface.text_rgb));
+        if entry.icon.is_some() {
+            check_bounds.left = item.rcItem.right - pixels(entry, 28.0);
+            check_bounds.right = item.rcItem.right - pixels(entry, 10.0);
         } else {
-            check_bounds.left += pixels(entry, 4.0);
-            check_bounds.right = item.rcItem.left + pixels(entry, 30.0);
+            check_bounds.left = item.rcItem.left + pixels(entry, 10.0);
+            check_bounds.right = item.rcItem.left + pixels(entry, 32.0);
         }
+        SetTextColor(
+            item.hDC,
+            color(if selected {
+                pal.selection_text_rgb
+            } else {
+                pal.accent_rgb
+            }),
+        );
         DrawTextW(
             item.hDC,
             &mut check,
@@ -426,10 +577,19 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, entry: &Entry) {
             flags | DT_CENTER | DT_NOPREFIX,
         );
     }
+
     if entry.submenu {
         let mut arrow: Vec<u16> = "›".encode_utf16().collect();
         let mut arrow_bounds = item.rcItem;
         arrow_bounds.left = arrow_bounds.right - pixels(entry, 25.0);
+        SetTextColor(
+            item.hDC,
+            color(if selected {
+                pal.selection_text_rgb
+            } else {
+                pal.muted_rgb
+            }),
+        );
         DrawTextW(
             item.hDC,
             &mut arrow,
@@ -437,60 +597,8 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, entry: &Entry) {
             flags | DT_CENTER | DT_NOPREFIX,
         );
     }
-    let _ = RestoreDC(item.hDC, saved);
-}
 
-unsafe fn paint_icon(item: &DRAWITEMSTRUCT, entry: &Entry, icon: MenuIcon, ink: COLORREF) {
-    // Points are in a 16 DIP square. The strokes belong to the native menu row.
-    let strokes: &[&[(f32, f32)]] = match icon {
-        MenuIcon::Open => &[
-            &[(4.0, 12.0), (12.0, 4.0)],
-            &[(5.0, 4.0), (12.0, 4.0), (12.0, 11.0)],
-        ],
-        MenuIcon::Pin => &[
-            &[
-                (5.0, 3.0),
-                (11.0, 3.0),
-                (10.0, 7.0),
-                (12.0, 10.0),
-                (4.0, 10.0),
-                (6.0, 7.0),
-                (5.0, 3.0),
-            ],
-            &[(8.0, 10.0), (8.0, 14.0)],
-        ],
-        MenuIcon::Folder => &[&[
-            (2.0, 13.0),
-            (2.0, 4.0),
-            (7.0, 4.0),
-            (9.0, 6.0),
-            (14.0, 6.0),
-            (14.0, 13.0),
-            (2.0, 13.0),
-        ]],
-        MenuIcon::Remove => &[&[(3.0, 8.0), (13.0, 8.0)]],
-        MenuIcon::Back => &[&[(10.0, 4.0), (6.0, 8.0), (10.0, 12.0)]],
-        MenuIcon::Add => &[&[(3.0, 8.0), (13.0, 8.0)], &[(8.0, 3.0), (8.0, 13.0)]],
-    };
-    let pen = CreatePen(PS_SOLID, pixels(entry, 1.3).max(1), ink);
-    if pen.0.is_null() {
-        return;
-    }
-    let old = SelectObject(item.hDC, HGDIOBJ(pen.0));
-    let x = item.rcItem.left + pixels(entry, 11.0);
-    let y = (item.rcItem.top + item.rcItem.bottom - pixels(entry, 16.0)) / 2;
-    for stroke in strokes {
-        let mut points = [POINT::default(); 8];
-        for (point, &(dx, dy)) in points.iter_mut().zip(stroke.iter()) {
-            *point = POINT {
-                x: x + pixels(entry, dx),
-                y: y + pixels(entry, dy),
-            };
-        }
-        let _ = Polyline(item.hDC, &points[..stroke.len()]);
-    }
-    SelectObject(item.hDC, old);
-    let _ = DeleteObject(HGDIOBJ(pen.0));
+    let _ = RestoreDC(item.hDC, saved);
 }
 
 fn mnemonic(label: &str) -> Option<char> {
@@ -593,59 +701,94 @@ mod tests {
     }
 
     #[test]
+    fn infers_macos_icons_and_destructive_flags_from_labels() {
+        assert_eq!(infer_menu_visual("打开"), (Some(MenuIcon::Open), false));
+        assert_eq!(
+            infer_menu_visual("固定在 Dock"),
+            (Some(MenuIcon::Pin), false)
+        );
+        assert_eq!(
+            infer_menu_visual("关闭全部窗口"),
+            (Some(MenuIcon::Close), true)
+        );
+        assert_eq!(
+            infer_menu_visual("从 Dock 移除"),
+            (Some(MenuIcon::Remove), true)
+        );
+        assert_eq!(
+            infer_menu_visual("清空废纸篓"),
+            (Some(MenuIcon::Trash), true)
+        );
+        assert_eq!(
+            infer_menu_visual("打开任务管理器"),
+            (Some(MenuIcon::TaskManager), false)
+        );
+        assert_eq!(
+            infer_menu_visual("设置…"),
+            (Some(MenuIcon::Settings), false)
+        );
+    }
+
+    #[test]
     fn native_menu_strings_and_item_data_survive_styling() {
         unsafe {
-            let menu = CreatePopupMenu().unwrap();
-            AppendMenuW(menu, MF_STRING, 7, w!("&Open")).unwrap();
-            let original = MENUITEMINFOW {
-                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_DATA,
-                dwItemData: 123,
-                ..Default::default()
-            };
-            SetMenuItemInfoW(menu, 0, true, &original).unwrap();
-            let guard = style(menu, ThemePreset::Glass, HWND::default());
-            let mut text = [0u16; 32];
-            let mut info = MENUITEMINFOW {
-                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_DATA | MIIM_FTYPE | MIIM_STRING,
-                dwTypeData: PWSTR(text.as_mut_ptr()),
-                cch: text.len() as u32,
-                ..Default::default()
-            };
-            GetMenuItemInfoW(menu, 0, true, &mut info).unwrap();
-            assert_eq!(
-                String::from_utf16_lossy(&text[..info.cch as usize]),
-                "&Open"
-            );
-            if !guard.items.is_empty() {
-                assert_ne!(info.fType.0 & MFT_OWNERDRAW.0, 0);
-                assert!(entry(info.dwItemData).is_some());
-                let mut measure = MEASUREITEMSTRUCT {
-                    CtlType: ODT_MENU,
-                    itemID: 7,
-                    itemData: info.dwItemData,
+            for preset in [
+                ThemePreset::Glass,
+                ThemePreset::MacosDark,
+                ThemePreset::Compact,
+            ] {
+                let menu = CreatePopupMenu().unwrap();
+                AppendMenuW(menu, MF_STRING, 7, w!("&Open")).unwrap();
+                let original = MENUITEMINFOW {
+                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_DATA,
+                    dwItemData: 123,
                     ..Default::default()
                 };
+                SetMenuItemInfoW(menu, 0, true, &original).unwrap();
+                let guard = style(menu, preset, HWND::default());
+                let mut text = [0u16; 32];
+                let mut info = MENUITEMINFOW {
+                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_DATA | MIIM_FTYPE | MIIM_STRING,
+                    dwTypeData: PWSTR(text.as_mut_ptr()),
+                    cch: text.len() as u32,
+                    ..Default::default()
+                };
+                GetMenuItemInfoW(menu, 0, true, &mut info).unwrap();
                 assert_eq!(
-                    handle_message(
-                        HWND::default(),
-                        WM_MEASUREITEM,
-                        WPARAM(0),
-                        LPARAM(&mut measure as *mut _ as isize),
-                    ),
-                    Some(LRESULT(1)),
+                    String::from_utf16_lossy(&text[..info.cch as usize]),
+                    "&Open"
                 );
-                assert!(measure.itemWidth > 32 && measure.itemHeight >= 32);
+                if !guard.items.is_empty() {
+                    assert_ne!(info.fType.0 & MFT_OWNERDRAW.0, 0);
+                    assert!(entry(info.dwItemData).is_some());
+                    let mut measure = MEASUREITEMSTRUCT {
+                        CtlType: ODT_MENU,
+                        itemID: 7,
+                        itemData: info.dwItemData,
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        handle_message(
+                            HWND::default(),
+                            WM_MEASUREITEM,
+                            WPARAM(0),
+                            LPARAM(&mut measure as *mut _ as isize),
+                        ),
+                        Some(LRESULT(1)),
+                    );
+                    assert!(measure.itemWidth > 32 && measure.itemHeight >= 32);
+                }
+                let token = info.dwItemData;
+                drop(guard);
+                info.fMask = MIIM_DATA | MIIM_FTYPE;
+                GetMenuItemInfoW(menu, 0, true, &mut info).unwrap();
+                assert_eq!(info.fType, MFT_STRING);
+                assert_eq!(info.dwItemData, 123);
+                assert!(entry(token).is_none());
+                DestroyMenu(menu).unwrap();
             }
-            let token = info.dwItemData;
-            drop(guard);
-            info.fMask = MIIM_DATA | MIIM_FTYPE;
-            GetMenuItemInfoW(menu, 0, true, &mut info).unwrap();
-            assert_eq!(info.fType, MFT_STRING);
-            assert_eq!(info.dwItemData, 123);
-            assert!(entry(token).is_none());
-            DestroyMenu(menu).unwrap();
         }
     }
 }

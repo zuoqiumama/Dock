@@ -10,7 +10,10 @@ use core::ffi::c_void;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::{
     CreateFontW, CreateSolidBrush, DeleteObject, FillRect, SetBkColor, SetBkMode, SetTextColor,
     HBRUSH, HDC, HGDIOBJ, TRANSPARENT,
@@ -55,7 +58,7 @@ fn input_child_rects(scale: f32) -> [InputRect; 4] {
 }
 
 fn input_font_height(scale: f32) -> i32 {
-    (9.0 * scale * 96.0 / 72.0).max(1.0) as i32
+    (crate::panel_chrome::FONT_BODY * scale).max(1.0) as i32
 }
 
 struct InputState {
@@ -162,6 +165,27 @@ pub unsafe fn prompt(
         DWMWA_USE_IMMERSIVE_DARK_MODE,
         &dark as *const i32 as *const c_void,
         4,
+    );
+    let corner = DWMWCP_ROUND.0;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &corner as *const i32 as *const c_void,
+        std::mem::size_of::<i32>() as u32,
+    );
+    let cap_color = material_color(material.rgb).0;
+    let txt_color = material_color(material.text_rgb).0;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_CAPTION_COLOR,
+        &cap_color as *const u32 as *const c_void,
+        std::mem::size_of::<u32>() as u32,
+    );
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_TEXT_COLOR,
+        &txt_color as *const u32 as *const c_void,
+        std::mem::size_of::<u32>() as u32,
     );
 
     let height = -input_font_height(scale);

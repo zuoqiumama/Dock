@@ -8,9 +8,10 @@ use std::thread::JoinHandle;
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, HMODULE, HWND, LPARAM, WPARAM,
+    CloseHandle, FreeLibrary, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, HMODULE, HWND, LPARAM,
+    WAIT_OBJECT_0, WPARAM,
 };
-use windows::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
@@ -18,7 +19,6 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
-    WAIT_OBJECT_0,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -26,7 +26,8 @@ pub const WM_SYSTEM_STATUS_CHANGED: u32 = WM_APP + 0x64;
 
 const LOW_BATTERY_PERCENT: u8 = 20;
 const MIC_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone";
-const WEBCAM_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam";
+const WEBCAM_KEY: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatusDotKind {
@@ -293,13 +294,8 @@ unsafe fn arm_registry_watch(key: HKEY, event: HANDLE) -> bool {
 }
 
 type IpNotifyCallback = unsafe extern "system" fn(*mut c_void, *mut c_void, u32);
-type NotifyIpInterfaceChangeFn = unsafe extern "system" fn(
-    u16,
-    IpNotifyCallback,
-    *const c_void,
-    u8,
-    *mut HANDLE,
-) -> u32;
+type NotifyIpInterfaceChangeFn =
+    unsafe extern "system" fn(u16, IpNotifyCallback, *const c_void, u8, *mut HANDLE) -> u32;
 type CancelMibChangeNotify2Fn = unsafe extern "system" fn(HANDLE) -> u32;
 type GetBestInterfaceFn = unsafe extern "system" fn(u32, *mut u32) -> u32;
 type GetBestInterfaceExFn = unsafe extern "system" fn(*const c_void, *mut u32) -> u32;

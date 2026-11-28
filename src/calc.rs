@@ -30,8 +30,8 @@ pub fn evaluate(raw: &str) -> Option<String> {
     if expr.is_empty() {
         return None;
     }
-    let (tokens, has_computation) = tokenize(expr)?;
-    if tokens.is_empty() || !has_computation {
+    let tokens = tokenize(expr)?;
+    if tokens.is_empty() {
         return None;
     }
     let mut parser = Parser {
@@ -66,11 +66,10 @@ fn normalize_expr(input: &str) -> String {
         .collect()
 }
 
-fn tokenize(expr: &str) -> Option<(Vec<Token>, bool)> {
+fn tokenize(expr: &str) -> Option<Vec<Token>> {
     let bytes = expr.as_bytes();
     let mut i = 0usize;
     let mut tokens = Vec::new();
-    let mut has_computation = false;
 
     while i < bytes.len() {
         let ch = bytes[i];
@@ -81,37 +80,30 @@ fn tokenize(expr: &str) -> Option<(Vec<Token>, bool)> {
         match ch {
             b'+' => {
                 tokens.push(Token::Plus);
-                has_computation = true;
                 i += 1;
             }
             b'-' => {
                 tokens.push(Token::Minus);
-                has_computation = true;
                 i += 1;
             }
             b'*' => {
                 tokens.push(Token::Star);
-                has_computation = true;
                 i += 1;
             }
             b'/' => {
                 tokens.push(Token::Slash);
-                has_computation = true;
                 i += 1;
             }
             b'%' => {
                 tokens.push(Token::Percent);
-                has_computation = true;
                 i += 1;
             }
             b'^' => {
                 tokens.push(Token::Caret);
-                has_computation = true;
                 i += 1;
             }
             b'(' => {
                 tokens.push(Token::LParen);
-                has_computation = true;
                 i += 1;
             }
             b')' => {
@@ -163,16 +155,13 @@ fn tokenize(expr: &str) -> Option<(Vec<Token>, bool)> {
                     "ceil" => "ceil",
                     _ => return None,
                 };
-                if !matches!(ident, "pi" | "e") {
-                    has_computation = true;
-                }
                 tokens.push(Token::Ident(ident));
             }
             _ => return None,
         }
     }
 
-    Some((tokens, has_computation))
+    Some(tokens)
 }
 
 struct Parser<'a> {
@@ -192,10 +181,7 @@ impl<'a> Parser<'a> {
     }
 
     fn starts_primary(token: Token) -> bool {
-        matches!(
-            token,
-            Token::Number(_) | Token::Ident(_) | Token::LParen
-        )
+        matches!(token, Token::Number(_) | Token::Ident(_) | Token::LParen)
     }
 
     fn enter(&mut self) -> Option<()> {
@@ -250,9 +236,9 @@ impl<'a> Parser<'a> {
                     lhs /= rhs;
                 }
                 Token::Percent
-                    if self
-                        .peek_next()
-                        .is_some_and(|next| Self::starts_primary(next) || matches!(next, Token::Plus | Token::Minus)) =>
+                    if self.peek_next().is_some_and(|next| {
+                        Self::starts_primary(next) || matches!(next, Token::Plus | Token::Minus)
+                    }) =>
                 {
                     self.pos += 1;
                     self.used_op = true;
@@ -311,9 +297,9 @@ impl<'a> Parser<'a> {
     fn parse_postfix(&mut self) -> Option<f64> {
         let mut value = self.parse_primary()?;
         while matches!(self.peek(), Some(Token::Percent))
-            && !self
-                .peek_next()
-                .is_some_and(|next| Self::starts_primary(next) || matches!(next, Token::Plus | Token::Minus))
+            && !self.peek_next().is_some_and(|next| {
+                Self::starts_primary(next) || matches!(next, Token::Plus | Token::Minus)
+            })
         {
             self.pos += 1;
             self.used_op = true;

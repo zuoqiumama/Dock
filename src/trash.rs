@@ -93,6 +93,35 @@ impl Drop for TrashWatcher {
     }
 }
 
+/// True when `title` represents Windows Recycle Bin (including Win11 Explorer tabs).
+pub fn is_recycle_bin_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed == "回收站"
+        || trimmed.starts_with("回收站 - ")
+        || trimmed.starts_with("回收站 — ")
+        || trimmed.starts_with("回收站(")
+        || trimmed.starts_with("回收站（")
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "recycle bin"
+        || lower.starts_with("recycle bin - ")
+        || lower.starts_with("recycle bin — ")
+        || lower.starts_with("recycle bin(")
+}
+
+/// True when an open window is a Windows Explorer window currently showing Recycle Bin.
+pub fn is_recycle_bin_window(exe_path: Option<&str>, title: &str) -> bool {
+    let is_explorer = exe_path.is_some_and(|path| {
+        std::path::Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+    });
+    is_explorer && is_recycle_bin_title(title)
+}
+
 /// Open the Windows Recycle Bin window via Explorer.
 pub unsafe fn open() -> Result<()> {
     let target = w!("shell:RecycleBinFolder");
@@ -186,5 +215,29 @@ mod tests {
             byte_size: 4096
         }
         .is_empty());
+    }
+
+    #[test]
+    fn identifies_recycle_bin_explorer_windows_in_chinese_and_english() {
+        assert!(is_recycle_bin_window(
+            Some(r"C:\Windows\explorer.exe"),
+            "回收站"
+        ));
+        assert!(is_recycle_bin_window(
+            Some(r"C:\Windows\EXPLORER.EXE"),
+            "回收站 - 文件资源管理器"
+        ));
+        assert!(is_recycle_bin_window(
+            Some(r"C:\Windows\explorer.exe"),
+            "Recycle Bin - File Explorer"
+        ));
+        assert!(!is_recycle_bin_window(
+            Some(r"C:\Windows\explorer.exe"),
+            "此电脑"
+        ));
+        assert!(!is_recycle_bin_window(
+            Some(r"C:\Apps\Code.exe"),
+            "回收站 - README.md"
+        ));
     }
 }

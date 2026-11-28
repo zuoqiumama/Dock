@@ -4,21 +4,34 @@
 
 ## 当前构建与测试基线
 
-- 2026-11-28，已完成两项升级并移除顶部灵动岛原型（保留主条应用连点 Genie 修复与所有既定功能）：
-  1. **Spotlight 玻璃化改版与内置计算器**（`src/calc.rs`、`src/drawer_icons.rs`、`src/command_palette.rs`）
-  2. **控制中心高频补齐与零轮询隐形系统微提示**（`Cargo.toml`、`src/brightness.rs`、`src/media.rs`、`src/system_status.rs`、`src/sysctl.rs`、`src/control_center.rs`、`src/dock.rs`、`src/render.rs`、`src/main.rs`）
-- 当前受限执行器环境下启动 Rust 工具链会因 DLL 初始化失败（`0xC0000142` / `-1073741502`）中止，且本机无可用 `python` 宿主（仅 Store 别名），按规则未反复重试 Rust 工具链；**本次改动尚未运行 `cargo fmt` / `clippy` / `cargo test` / 发布构建**，请在交互式 PowerShell / DSH 桌面会话执行 `.\build.cmd -Verify` 完成验证并更新根目录 `FeatherDock.exe`。
-- DSH 适配器沿用此前 **11/11 项 Node 测试**的验证结果。
+- 2026-11-28，已完成**弹出层/右键菜单/设置页的 macOS Sonoma / Sequoia 美化重构与控制中心功能扩展**，并完成以下三项体验统一：
+  1. **设置页对齐与防遮挡修正**（`src/settings_window.rs`）：分段按钮与选卡文字改为居中加内边距、通用页高度调至 `568.0` DIP（行高 `40.0`）使四项开关完整呈现不裁切。
+  2. **全项目四级分层字号统一**（`src/panel_chrome.rs` 导出 `FONT_TITLE = 16.0`、`FONT_BODY = 13.0`、`FONT_CAPTION = 11.5`、`FONT_MICRO = 10.0`，覆盖 `settings_window.rs`、`control_center.rs`、`drawer.rs`、`command_palette.rs`、`agent_popup.rs`、`menu_style.rs`、`window_preview.rs`、`drawer_input.rs`、`render.rs`）。
+  3. **回收站 / 废纸篓动画与常规应用统一**（`src/trash.rs`、`src/dock.rs`、`src/main.rs`）：支持连续抛物线冷启动弹跳、自动识别并绑定打开中的回收站 Explorer 窗口，以及前台最小化/还原/中途打断反向播放 Genie 动画。
+- 完整自动化验证已全部通过（通过直接调用 `cargo +stable-x86_64-pc-windows-gnu` 完成，`build.ps1` / `dev-env.ps1` 在受限执行器下直接调 gnu-bin shim 仍会触发 `-1073741502` / `0xC0000142`）：
+  - `cargo +stable-x86_64-pc-windows-gnu fmt --all -- --check`：通过（exit 0）
+  - `cargo +stable-x86_64-pc-windows-gnu clippy --all-targets --locked -- -D warnings`：通过（exit 0，0 警告）
+  - `cargo +stable-x86_64-pc-windows-gnu test --locked`：**349 passed; 0 failed**（0 ignored，0.33s）
+  - `cargo +stable-x86_64-pc-windows-gnu build --release --locked`：通过（17.28s），已暂存为 `outputs/pending/FeatherDock.exe`（`1,585,152` 字节）；`icacls` 确认文件具备 `Mandatory Label\Medium Mandatory Level:(NW)`；未改写根目录正在运行的 `FeatherDock.exe`。
+- DSH 适配器沿用此前 **11/11 项 Node 测试**的验证结果。真实交互桌面视觉效果待用户退出旧进程并从根目录发布运行新版（`.\FeatherDock.exe --quit` 后执行 `.\build.cmd -Run`）后实机确认。
 
 ## 当前已验证能力与实现结论
 
-### Spotlight 玻璃化改版与内置计算器（静态审查完成，待交互构建验证）
+### macOS Sonoma / Sequoia 视觉统一升级与控制中心扩展（349 项回归与暂存构建通过，待交互桌面实机观感确认）
+
+- **共享材质与控件原语**（`src/theme.rs`、`src/panel_chrome.rs`）：新增 `PanelPalette` 为 6 套主题（`glass`、`compact`、`solid`、`macos`、`macos-dark`、`contrast`）统一定义玻璃壳层、模块卡悬停/激活边框、Apple Blue/Red 选中态、胶囊滑块、Switch 开关及 Windows 11 `Segoe Fluent Icons` / Windows 10 `Segoe MDL2 Assets` 自动图标字体回退。
+- **控制中心 Bento 布局与扩展系统控制**（`src/control_center.rs`、`src/sysctl.rs`、`src/main.rs`）：主面板重构为双栏 Bento 网格（左侧 Wi-Fi/蓝牙/输入法三合一连接卡附当前 SSID 与连接状态；右侧勿扰模式 + 系统浅/深色切换 + 桌面图标隐藏开关），保留按需显示器亮度胶囊滑块与带输出设备切换胶囊的声音卡片，新增四格快捷控制条（防休眠 / 系统麦克风静音 / 截图工具 / 屏幕投影），可选 SMTC 媒体卡与底部电池/电源-时钟-设置栏；五个内页统一升级，电源页新增「锁定屏幕」与「关闭显示器（`SC_MONITORPOWER`）」。保持全线事件驱动与关闭零占用，未启用轮询。
+- **全主题 macOS 圆角右键菜单**（`src/menu_style.rs`）：将 owner-drawn 圆角选区（Apple Blue / 危险项 Apple Red，圆角半径 ~5.5 DIP）与抗锯齿图标列扩展至除 `contrast`/系统高对比外的所有主题，为未显式指定图标的菜单自动匹配图标且避免右对齐勾选重叠，同时保持 Win32 `HMENU` 快捷键、焦点与无障碍支持。
+- **程序抽屉、Spotlight、Agent 弹层与窗口预览细节**（`src/drawer.rs`、`src/drawer_input.rs`、`src/command_palette.rs`、`src/agent_popup.rs`、`src/window_preview.rs`）：抽屉开启 `HostBackdrop` 真模糊（Genie 折叠/展开期间禁用模糊以防拖影，落定后切换为磨砂）并接入 `uniform_icon_tiles` 可选 Squircle 底板与圆角输入框标题栏；Spotlight 升级为 Apple Blue 选中胶囊、计数胶囊与滚动条；Agent 会话卡复用共享玻璃壳层；窗口预览关闭按钮改为 macOS 交通灯红。
+- **GPU 合成 macOS 系统设置窗口**（`src/settings_window.rs`、`src/preferences.rs`）：使用独立 `WS_EX_NOREDIRECTIONBITMAP` + `Glass` 分栏无边框圆角窗口，包含交通灯关闭/最小化、磨砂侧栏与 5 个分类标签（「通用」「外观」含 6 主题预览卡片与 6 Dock 形态卡片、「布局与快捷键」含实时预览/恢复默认/取消/保存底栏、「常驻应用」「Agent 与勿扰」）；修复 `WM_MOUSELEAVE` 悬停残影、按下-抬起配对点击校验以及在开启 `follow_system` 时点选显式主题卡立即生效的细节；原有布局预览逻辑归并入设置窗口，`src/preferences.rs` 精简保留 `merge_preview` 与消息常量。
+
+### Spotlight 玻璃化改版与内置计算器（344 项回归验证通过，待交互桌面验收）
 
 - **居中 `HostBackdrop` 玻璃悬浮窗与中文 IME 保留**（`src/command_palette.rs`）：使用 `WS_EX_NOREDIRECTIONBITMAP` + `Glass` 合成圆角玻璃面板，动态随结果行数调整高度并按工作区边界居中定位；保留隐藏尺寸 `2px` 锚定光标位置的原生 `EDIT` 子控件并拦截 `WM_ERASEBKGND` / `WM_PAINT` 与 IME 组合状态（`WM_IME_STARTCOMPOSITION` / `WM_IME_ENDCOMPOSITION`），确保中文输入法候选框定位和输入行为稳定。
 - **异步图标与分类标签**（`src/command_palette.rs`、`src/drawer_icons.rs`）：结果行展示左侧应用/文件图标（复用 `drawer_icons::cached_bmp_path` 与独立助手进程提取，零 UI 线程 Shell 调用）、Agent 状态圆点徽标或计算器图标，以及右侧圆角分类标签。
 - **纯内存零 I/O 表达式计算器**（`src/calc.rs`）：支持四则运算、乘方（右结合）、取模/百分比（`200 * 15%` 与 `10 % 3`）、隐式乘法、全角中文数学符号与常见函数（`sqrt`/`abs`/`sin`/`cos`/`tan`/`ln`/`log`/`round`/`floor`/`ceil`），裸数字不触发以保留数字标题检索；结果置顶并支持回车通过 `copy_text_to_clipboard` 直接复制到剪贴板。
 
-### 控制中心高频补齐与零轮询微状态点（静态审查完成，待交互构建验证）
+### 控制中心高频补齐与零轮询微状态点（344 项回归验证通过，待交互桌面验收）
 
 - **按需屏幕亮度滑块**（`src/brightness.rs`、`src/control_center.rs`）：仅在控制中心打开期间探测 `\\.\LCD` 与 `dxva2.dll` DDC/CI 接口，通过 `Condvar` 合并拖动更新并异步写入，无支持显示器时自动隐藏，关闭即释放线程与句柄。
 - **事件驱动 SMTC 媒体播放卡片**（`src/media.rs`、`src/control_center.rs`）：仅在控制中心打开期间于独立 WinRT MTA 线程订阅 `CurrentSessionChanged`、`MediaPropertiesChanged` 与 `PlaybackInfoChanged`，通过 WIC 解码圆角封面并提供上一曲/播放暂停/下一曲控制，无播放会话时自动收起。

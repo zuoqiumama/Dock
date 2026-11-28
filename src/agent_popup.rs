@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::agent_state::{self, AgentDockSummary, AgentState, SessionSource};
 use crate::geometry;
 use crate::glass::Glass;
-use crate::panel_chrome::text_format as create_trimmed_format;
+use crate::panel_chrome::{draw_glass_shell, text_format as create_trimmed_format};
 use crate::theme::ThemePreset;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -145,7 +145,6 @@ struct PopupLayout {
     row_gap: f32,
     footer_top: f32,
     footer_height: f32,
-    radius: f32,
 }
 
 impl PopupLayout {
@@ -288,7 +287,6 @@ fn compute_layout(
         row_gap,
         footer_top,
         footer_height: footer_h,
-        radius: 16.0 * dpi,
     }
 }
 
@@ -306,37 +304,37 @@ impl TextFormats {
         let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let header = create_trimmed_format(
             &factory,
-            13.5 * dpi,
+            crate::panel_chrome::FONT_BODY * dpi,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let pill = create_trimmed_format(
             &factory,
-            10.5 * dpi,
+            crate::panel_chrome::FONT_MICRO * dpi,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
         let title = create_trimmed_format(
             &factory,
-            12.5 * dpi,
+            crate::panel_chrome::FONT_BODY * dpi,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let detail = create_trimmed_format(
             &factory,
-            11.0 * dpi,
+            crate::panel_chrome::FONT_CAPTION * dpi,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let meta = create_trimmed_format(
             &factory,
-            10.5 * dpi,
+            crate::panel_chrome::FONT_MICRO * dpi,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         )?;
         let footer = create_trimmed_format(
             &factory,
-            10.5 * dpi,
+            crate::panel_chrome::FONT_MICRO * dpi,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
@@ -976,10 +974,12 @@ unsafe fn paint(state: &PopupState) {
     let palette = state.theme.agent_palette();
     let dpi = state.dpi.max(1.0);
 
+    let palette_theme = state.theme.panel_palette();
+    let frosted = surface.backdrop && state.glass.has_backdrop();
     let _ = state.glass.update_backdrop(
         (0.0, 0.0, w, h),
-        layout.radius,
-        if surface.backdrop { 1.0 } else { 0.0 },
+        palette_theme.radius * dpi,
+        if frosted { 1.0 } else { 0.0 },
     );
 
     let dc = state.glass.dc();
@@ -987,30 +987,7 @@ unsafe fn paint(state: &PopupState) {
     dc.BeginDraw();
     dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
 
-    let card_rr = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
-            left: 0.5,
-            top: 0.5,
-            right: w - 0.5,
-            bottom: h - 0.5,
-        },
-        radiusX: layout.radius,
-        radiusY: layout.radius,
-    };
-    let bg_alpha = if surface.backdrop && !state.glass.has_backdrop() {
-        0.96
-    } else {
-        surface.alpha
-    };
-    brush.SetColor(&rgba(surface.rgb.0, surface.rgb.1, surface.rgb.2, bg_alpha));
-    dc.FillRoundedRectangle(&card_rr, brush);
-    brush.SetColor(&rgba(
-        surface.border_rgb.0,
-        surface.border_rgb.1,
-        surface.border_rgb.2,
-        surface.border_alpha,
-    ));
-    dc.DrawRoundedRectangle(&card_rr, brush, 1.0 * dpi.min(1.5), None);
+    draw_glass_shell(dc, brush, w, h, dpi, &palette_theme, frosted);
 
     // Header: Agent name + aggregate badge pill
     let (badge_label, badge_state) = header_status_badge(&state.summary);

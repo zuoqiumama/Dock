@@ -43,7 +43,8 @@ use crate::glass::Glass;
 use crate::launch_anim::panel::{transition_from, CLOSE_ANIM_SECS, OPEN_ANIM_SECS};
 use crate::launch_anim::PanelGenie;
 use crate::menu_style::MenuIcon;
-use crate::theme::SurfaceTheme;
+use crate::panel_chrome::{color_alpha, draw_glass_shell, draw_hairline, stroke_round};
+use crate::theme::{PanelPalette, SurfaceTheme};
 
 /// Cursor travel (device px) before a press turns into a drag rather than a click.
 const DRAG_THRESHOLD: f32 = 6.0;
@@ -220,6 +221,8 @@ struct Drawer {
     lifetime: Rc<()>,
     owner: HWND,
     material: SurfaceTheme,
+    palette: PanelPalette,
+    uniform_tiles: bool,
     glass: Glass,
     brush: ID2D1SolidColorBrush,
     title: IDWriteTextFormat,
@@ -257,6 +260,7 @@ struct Drawer {
     animating: bool,
     anim_start: Instant,
     collapse_from: f32,
+    presented_frosted: std::cell::Cell<bool>,
     pending_icons: Vec<usize>, // entry indices still waiting for a GPU bitmap
     icon_timer_armed: bool,
     icon_reveal: IconReveal,
@@ -307,10 +311,6 @@ fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
 
 fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
-}
-
-fn material_color(rgb: (f32, f32, f32), alpha: f32) -> D2D1_COLOR_F {
-    rgba(rgb.0, rgb.1, rgb.2, alpha)
 }
 
 fn in_rect(rc: &D2D_RECT_F, x: f32, y: f32) -> bool {
@@ -398,7 +398,7 @@ unsafe fn app_label_format(factory: &IDWriteFactory, dpi: f32) -> Result<IDWrite
         DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL,
-        11.5 * dpi,
+        crate::panel_chrome::FONT_CAPTION * dpi,
         w!(""),
     )?;
     format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
@@ -1140,12 +1140,32 @@ unsafe fn draw_cell(
     let s = |v: f32| v * dpi;
     let alpha = if dragging { a * 0.3 } else { a };
     if hovered && !dragging {
+        let hl = rect(
+            cell.left + s(2.0),
+            cell.top + s(1.0),
+            cell.right - s(2.0),
+            cell.bottom - s(1.0),
+        );
         fill_round(
             dc,
             &panel.brush,
-            cell,
-            8.0 * dpi,
-            material_color(panel.material.hover_rgb, panel.material.hover_alpha * a),
+            hl,
+            12.0 * dpi,
+            color_alpha(
+                panel.palette.module_rgb,
+                (panel.palette.module_alpha * 0.92).min(0.95) * a,
+            ),
+        );
+        stroke_round(
+            dc,
+            &panel.brush,
+            hl,
+            12.0 * dpi,
+            dpi.max(1.0),
+            color_alpha(
+                panel.palette.module_border_rgb,
+                panel.palette.module_border_alpha * 1.4 * a,
+            ),
         );
     }
     let icon_w = s(ICON).min((cell.right - cell.left).max(0.0));
@@ -1158,7 +1178,37 @@ unsafe fn draw_cell(
     );
     match &entry.icon {
         Some(bmp) => {
-            let dest = fit_icon(icon_box, bmp.GetSize());
+            let draw_slot = if panel.uniform_tiles {
+                let tile_r = s(ICON) * 0.24;
+                fill_round(
+                    dc,
+                    &panel.brush,
+                    icon_box,
+                    tile_r,
+                    color_alpha(panel.palette.module_rgb, 0.92 * alpha),
+                );
+                stroke_round(
+                    dc,
+                    &panel.brush,
+                    icon_box,
+                    tile_r,
+                    dpi.max(1.0),
+                    color_alpha(
+                        panel.palette.module_border_rgb,
+                        panel.palette.module_border_alpha * 1.4 * alpha,
+                    ),
+                );
+                let pad = s(4.5);
+                rect(
+                    icon_box.left + pad,
+                    icon_box.top + pad,
+                    icon_box.right - pad,
+                    icon_box.bottom - pad,
+                )
+            } else {
+                icon_box
+            };
+            let dest = fit_icon(draw_slot, bmp.GetSize());
             dc.DrawBitmap(
                 bmp,
                 Some(&dest),
@@ -1174,7 +1224,7 @@ unsafe fn draw_cell(
                 dc,
                 &panel.brush,
                 icon_box,
-                s(ICON) * 0.22,
+                s(ICON) * 0.24,
                 rgba(r, g, b, alpha),
             );
             draw_text(
@@ -1194,7 +1244,7 @@ unsafe fn draw_cell(
         &entry.label,
         &panel.label,
         app_label_box(cell, dpi),
-        material_color(panel.material.text_rgb, 0.98 * alpha),
+        color_alpha(panel.palette.text_rgb, 0.98 * alpha),
         false,
     );
 }
@@ -1204,11 +1254,20 @@ unsafe fn render(panel: &Drawer) {
 }
 
 unsafe fn render_frame(panel: &Drawer, content_changed: bool) {
+    let collapse = panel.collapse();
+    let frosted = collapse <= 0.0005 && panel.palette.uses_backdrop && panel.glass.has_backdrop();
+    let _ = panel.glass.update_backdrop(
+        (0.0, 0.0, panel.width, panel.height),
+        panel.palette.radius * panel.dpi,
+        if frosted { 1.0 } else { 0.0 },
+    );
     let result = panel.genie.present(
         &panel.glass,
-        panel.collapse(),
-        content_changed || panel.drag.as_ref().is_some_and(|d| d.active),
-        || paint_drawer(panel),
+        collapse,
+        content_changed
+            || panel.drag.as_ref().is_some_and(|d| d.active)
+            || panel.presented_frosted.get() != frosted,
+        || paint_drawer(panel, frosted),
     );
     if let Err(error) = result {
         let source = HWND(PANEL_HWND.load(Ordering::Relaxed) as *mut c_void);
@@ -1219,47 +1278,30 @@ unsafe fn render_frame(panel: &Drawer, content_changed: bool) {
             error,
             &RENDER_ERROR_POSTED,
         );
+    } else {
+        panel.presented_frosted.set(frosted);
     }
 }
 
-unsafe fn paint_drawer(panel: &Drawer) {
+unsafe fn paint_drawer(panel: &Drawer, frosted: bool) {
     let a = 1.0;
     let dpi = panel.dpi;
     let s = |v: f32| v * dpi;
     let dc = panel.glass.dc();
     dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-    // Compose the entire card at native resolution before projecting it.
-    let bg = rect(
-        0.5 * dpi,
-        0.5 * dpi,
-        panel.width - 0.5 * dpi,
-        panel.height - 0.5 * dpi,
-    );
-    fill_round(
+    draw_glass_shell(
         dc,
         &panel.brush,
-        bg,
-        panel.material.radius * dpi,
-        material_color(panel.material.rgb, panel.material.alpha * a),
-    );
-    panel.brush.SetColor(&material_color(
-        panel.material.border_rgb,
-        panel.material.border_alpha * a,
-    ));
-    dc.DrawRoundedRectangle(
-        &D2D1_ROUNDED_RECT {
-            rect: bg,
-            radiusX: panel.material.radius * dpi,
-            radiusY: panel.material.radius * dpi,
-        },
-        &panel.brush,
-        1.0 * dpi,
-        None,
+        panel.width,
+        panel.height,
+        dpi,
+        &panel.palette,
+        frosted,
     );
 
-    // --- header title ---
+    // --- header title + count pill ---
     let right = panel.width - s(LPAD);
-    let split = (right - s(84.0)).max(panel.width * 0.52);
+    let split = (right - s(88.0)).max(panel.width * 0.52);
     let header = rect(s(LPAD), s(13.0), split, s(42.0));
     draw_text(
         dc,
@@ -1267,7 +1309,7 @@ unsafe fn paint_drawer(panel: &Drawer) {
         panel.notice.as_deref().unwrap_or("程序抽屉"),
         &panel.title,
         header,
-        material_color(panel.material.text_rgb, a),
+        color_alpha(panel.palette.text_rgb, a),
         false,
     );
     let count = if panel.query.is_empty() {
@@ -1276,51 +1318,67 @@ unsafe fn paint_drawer(panel: &Drawer) {
         format!("{} 项结果", panel.layout.cells.len())
     };
     if panel.notice.is_none() {
+        let pill_w = s(76.0).min((right - split).max(0.0));
+        let pill = rect(right - pill_w, s(17.0), right, s(38.0));
+        fill_round(
+            dc,
+            &panel.brush,
+            pill,
+            s(10.5),
+            color_alpha(
+                panel.palette.badge_off_rgb,
+                panel.palette.badge_off_alpha * a,
+            ),
+        );
         draw_text(
             dc,
             &panel.brush,
             &count,
             &panel.count,
-            rect(split, header.top, right, header.bottom),
-            material_color(panel.material.muted_rgb, a),
+            rect(
+                pill.left + s(6.0),
+                pill.top,
+                pill.right - s(8.0),
+                pill.bottom,
+            ),
+            color_alpha(panel.palette.muted_rgb, a),
             false,
         );
     }
 
+    // --- macOS recessed capsule search bar ---
     let query_rect = rect(s(LPAD), s(48.0), right, s(81.0));
     let search_text = if panel.query.is_empty() {
         "搜索应用，支持拼音和首字母"
     } else {
         &panel.query
     };
-    panel
-        .brush
-        .SetColor(&material_color(panel.material.muted_rgb, 0.075 * a));
-    dc.FillRoundedRectangle(
-        &D2D1_ROUNDED_RECT {
-            rect: query_rect,
-            radiusX: s(8.0),
-            radiusY: s(8.0),
-        },
+    fill_round(
+        dc,
         &panel.brush,
+        query_rect,
+        s(12.0),
+        color_alpha(panel.palette.input_rgb, panel.palette.input_alpha * a),
     );
-    panel
-        .brush
-        .SetColor(&material_color(panel.material.muted_rgb, 0.18 * a));
-    dc.DrawRoundedRectangle(
-        &D2D1_ROUNDED_RECT {
-            rect: query_rect,
-            radiusX: s(8.0),
-            radiusY: s(8.0),
-        },
+    stroke_round(
+        dc,
         &panel.brush,
+        query_rect,
+        s(12.0),
         s(1.0),
-        None,
+        if panel.query.is_empty() {
+            color_alpha(
+                panel.palette.input_border_rgb,
+                panel.palette.input_border_alpha * a,
+            )
+        } else {
+            color_alpha(panel.palette.accent_rgb, 0.85 * a)
+        },
     );
     let search_icon = rect(
-        s(LPAD + 6.0),
+        s(LPAD + 8.0),
         query_rect.top,
-        s(LPAD + 29.0),
+        s(LPAD + 30.0),
         query_rect.bottom,
     );
     draw_text(
@@ -1329,7 +1387,11 @@ unsafe fn paint_drawer(panel: &Drawer) {
         "\u{E721}",
         &panel.icons,
         search_icon,
-        material_color(panel.material.muted_rgb, a),
+        if panel.query.is_empty() {
+            color_alpha(panel.palette.muted_rgb, a)
+        } else {
+            color_alpha(panel.palette.accent_rgb, a)
+        },
         false,
     );
     draw_text(
@@ -1340,17 +1402,14 @@ unsafe fn paint_drawer(panel: &Drawer) {
         rect(
             search_icon.right + s(4.0),
             query_rect.top,
-            right - s(8.0),
+            right - s(10.0),
             query_rect.bottom,
         ),
-        material_color(
-            if panel.query.is_empty() {
-                panel.material.muted_rgb
-            } else {
-                panel.material.text_rgb
-            },
-            a,
-        ),
+        if panel.query.is_empty() {
+            color_alpha(panel.palette.muted_rgb, a)
+        } else {
+            color_alpha(panel.palette.text_rgb, a)
+        },
         false,
     );
     if panel.layout.cells.is_empty() && (!panel.query.is_empty() || panel.sections.is_empty()) {
@@ -1370,12 +1429,12 @@ unsafe fn paint_drawer(panel: &Drawer) {
             },
             &panel.section,
             empty,
-            material_color(panel.material.muted_rgb, a),
+            color_alpha(panel.palette.muted_rgb, a),
             false,
         );
     }
 
-    // --- scrollable categorized content (clipped to the viewport, translated by scroll) ---
+    // --- scrollable categorized content ---
     let grid_top = panel.grid_top();
     let viewport = rect(0.0, grid_top, panel.width, grid_top + panel.viewport_h);
     dc.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -1384,7 +1443,6 @@ unsafe fn paint_drawer(panel: &Drawer) {
     let vis_top = panel.scroll;
     let vis_bot = panel.scroll + panel.viewport_h;
 
-    // highlight the section a dragged tile would drop into (drawn under everything else)
     if let Some(drag) = panel.drag.as_ref().filter(|d| d.active) {
         if let Some((cx, cy)) = panel.content_point(drag.cur_x, drag.cur_y) {
             let m = metrics(panel.width, panel.dpi);
@@ -1402,18 +1460,14 @@ unsafe fn paint_drawer(panel: &Drawer) {
                         dc,
                         &panel.brush,
                         hl,
-                        s(10.0),
-                        material_color(
-                            panel.material.accent_rgb,
-                            panel.material.selected_alpha * a,
-                        ),
+                        s(12.0),
+                        color_alpha(panel.palette.accent_rgb, 0.14 * a),
                     );
                 }
             }
         }
     }
 
-    // section headers (category name + count, hairline divider, and edit buttons)
     for band in &panel.layout.bands {
         if band.grid_bottom < vis_top || band.header.top > vis_bot {
             continue;
@@ -1426,36 +1480,59 @@ unsafe fn paint_drawer(panel: &Drawer) {
         } else {
             format!("{} · {}", sec.name, sec.entries.len())
         };
-        let right = if is_custom {
+        let hdr_right = if is_custom {
             hdr.right - s(58.0)
         } else {
             hdr.right - s(4.0)
         };
-        let label_rc = rect(hdr.left + s(4.0), hdr.top, right, hdr.bottom);
+        let label_rc = rect(hdr.left + s(4.0), hdr.top, hdr_right, hdr.bottom);
         draw_text(
             dc,
             &panel.brush,
             &name,
             &panel.section,
             label_rc,
-            material_color(panel.material.muted_rgb, a),
+            color_alpha(panel.palette.muted_rgb, a),
             false,
         );
-        panel.brush.SetColor(&material_color(
-            panel.material.muted_rgb,
-            panel.material.divider_alpha * a,
-        ));
-        let ly = hdr.bottom - s(1.0);
-        dc.FillRectangle(&rect(hdr.left, ly, hdr.right, ly + s(1.0)), &panel.brush);
+        draw_hairline(
+            dc,
+            &panel.brush,
+            (hdr.left, hdr.right),
+            hdr.bottom - s(1.0),
+            dpi,
+            &panel.palette,
+            a,
+        );
         if is_custom {
             let (ren, del) = header_action_rects(hdr, dpi);
+            fill_round(
+                dc,
+                &panel.brush,
+                ren,
+                s(6.0),
+                color_alpha(
+                    panel.palette.badge_off_rgb,
+                    panel.palette.badge_off_alpha * a,
+                ),
+            );
+            fill_round(
+                dc,
+                &panel.brush,
+                del,
+                s(6.0),
+                color_alpha(
+                    panel.palette.badge_off_rgb,
+                    panel.palette.badge_off_alpha * a,
+                ),
+            );
             draw_text(
                 dc,
                 &panel.brush,
                 "\u{E70F}",
                 &panel.icons,
                 ren,
-                material_color(panel.material.muted_rgb, 0.9 * a),
+                color_alpha(panel.palette.muted_rgb, 0.95 * a),
                 false,
             );
             draw_text(
@@ -1464,13 +1541,12 @@ unsafe fn paint_drawer(panel: &Drawer) {
                 "\u{E74D}",
                 &panel.icons,
                 del,
-                material_color(panel.material.muted_rgb, a),
+                color_alpha(panel.palette.red, 0.85 * a),
                 false,
             );
         }
     }
 
-    // program tiles (the one being dragged is dimmed at its source)
     for (i, cell) in panel.layout.cells.iter().enumerate() {
         if cell.rect.bottom < vis_top || cell.rect.top > vis_bot {
             continue;
@@ -1495,30 +1571,36 @@ unsafe fn paint_drawer(panel: &Drawer) {
     dc.PopAxisAlignedClip();
 
     let footer = footer_button(panel.width, panel.height, dpi);
-    panel.brush.SetColor(&material_color(
-        panel.material.muted_rgb,
-        panel.material.divider_alpha * a,
-    ));
-    dc.FillRectangle(
-        &rect(s(LPAD), footer.top - s(4.0), right, footer.top - s(3.0)),
+    draw_hairline(
+        dc,
         &panel.brush,
+        (s(LPAD), right),
+        footer.top - s(4.0),
+        dpi,
+        &panel.palette,
+        a,
     );
-    if panel.add_hovered {
-        fill_round(
-            dc,
-            &panel.brush,
-            footer,
-            s(8.0),
-            material_color(panel.material.hover_rgb, panel.material.hover_alpha * a),
-        );
-    }
+    fill_round(
+        dc,
+        &panel.brush,
+        footer,
+        s(9.0),
+        if panel.add_hovered {
+            color_alpha(panel.palette.accent_rgb, 0.16 * a)
+        } else {
+            color_alpha(
+                panel.palette.badge_off_rgb,
+                panel.palette.badge_off_alpha * 0.75 * a,
+            )
+        },
+    );
     let plus = rect(
-        footer.left + s(3.0),
+        footer.left + s(5.0),
         footer.top,
-        footer.left + s(26.0),
+        footer.left + s(27.0),
         footer.bottom,
     );
-    let ink = material_color(panel.material.accent_rgb, a);
+    let ink = color_alpha(panel.palette.accent_rgb, a);
     draw_text(dc, &panel.brush, "\u{E710}", &panel.icons, plus, ink, false);
     draw_text(
         dc,
@@ -1530,7 +1612,6 @@ unsafe fn paint_drawer(panel: &Drawer) {
         false,
     );
 
-    // --- slim scrollbar indicator (only when there's overflow) ---
     if panel.max_scroll > 0.5 {
         let track_h = panel.viewport_h;
         let frac = (panel.viewport_h / (panel.viewport_h + panel.max_scroll)).clamp(0.1, 1.0);
@@ -1544,11 +1625,10 @@ unsafe fn paint_drawer(panel: &Drawer) {
             &panel.brush,
             bar,
             s(1.5),
-            material_color(panel.material.muted_rgb, 0.32 * a),
+            color_alpha(panel.palette.muted_rgb, 0.34 * a),
         );
     }
 
-    // --- drag ghost: keep the raw client pointer centred under the base transform ---
     if let Some(drag) = panel.drag.as_ref().filter(|d| d.active) {
         if let Some((px, py)) = panel.genie.source_point(drag.cur_x, drag.cur_y) {
             let grid = metrics(panel.width, dpi);
@@ -1562,24 +1642,15 @@ unsafe fn paint_drawer(panel: &Drawer) {
                 &panel.brush,
                 gcell,
                 12.0 * dpi,
-                material_color(
-                    panel.material.rgb,
-                    (panel.material.alpha + 0.08).min(1.0) * a,
-                ),
+                color_alpha(panel.palette.module_rgb, 0.96 * a),
             );
-            panel.brush.SetColor(&material_color(
-                panel.material.border_rgb,
-                panel.material.border_alpha * a,
-            ));
-            dc.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: gcell,
-                    radiusX: 12.0 * dpi,
-                    radiusY: 12.0 * dpi,
-                },
+            stroke_round(
+                dc,
                 &panel.brush,
+                gcell,
+                12.0 * dpi,
                 s(1.0),
-                None,
+                color_alpha(panel.palette.accent_rgb, 0.6 * a),
             );
             draw_cell(panel, gcell, &panel.entries[drag.entry], a, false, false);
         }
@@ -2402,13 +2473,16 @@ unsafe fn open(
 
     // Share the dock's D3D11 + Direct2D devices so the startup-decoded icon
     // bitmaps can be drawn on this surface directly (no per-open upload).
+    let theme = crate::dock_theme(dock_hwnd);
+    let palette = theme.panel_palette();
+    let uniform_tiles = crate::dock_uniform_icon_tiles(dock_hwnd);
     let shared = crate::dock_shared_gpu(dock_hwnd);
     let glass = match Glass::new(
         hwnd,
         width as u32,
         height as u32,
         shared.as_ref().map(|(d3d, d2d)| (d3d, d2d)),
-        false,
+        palette.uses_backdrop,
     ) {
         Ok(glass) => glass,
         Err(error) => {
@@ -2439,7 +2513,9 @@ unsafe fn open(
     let panel = Box::into_raw(Box::new(Drawer {
         lifetime: Rc::new(()),
         owner: dock_hwnd,
-        material: crate::dock_theme(dock_hwnd).panel_card(),
+        material: theme.panel_card(),
+        palette,
+        uniform_tiles,
         glass,
         brush,
         title,
@@ -2486,6 +2562,7 @@ unsafe fn open(
             Instant::now()
         },
         collapse_from: 1.0,
+        presented_frosted: std::cell::Cell::new(false),
         pending_icons,
         icon_timer_armed: false,
         icon_reveal: IconReveal::default(),
@@ -2536,19 +2613,19 @@ unsafe fn resources(
 
     let title = crate::panel_chrome::text_format(
         dwrite,
-        17.0 * dpi,
+        crate::panel_chrome::FONT_TITLE * dpi,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         DWRITE_TEXT_ALIGNMENT_LEADING,
     )?;
     let section = crate::panel_chrome::text_format(
         dwrite,
-        12.0 * dpi,
+        crate::panel_chrome::FONT_CAPTION * dpi,
         DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_TEXT_ALIGNMENT_LEADING,
     )?;
     let count = crate::panel_chrome::text_format(
         dwrite,
-        11.5 * dpi,
+        crate::panel_chrome::FONT_CAPTION * dpi,
         DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_TEXT_ALIGNMENT_TRAILING,
     )?;

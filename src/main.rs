@@ -386,6 +386,16 @@ pub(crate) unsafe fn dock_do_not_disturb(hwnd: HWND) -> bool {
     !ptr.is_null() && (*ptr).settings.do_not_disturb
 }
 
+pub(crate) unsafe fn dock_hide_desktop_icons(hwnd: HWND) -> bool {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const App;
+    !ptr.is_null() && (*ptr).settings.hide_desktop_icons
+}
+
+pub(crate) unsafe fn dock_uniform_icon_tiles(hwnd: HWND) -> bool {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const App;
+    !ptr.is_null() && (*ptr).dock.uniform_icon_tiles
+}
+
 pub(crate) unsafe fn dock_system_status(hwnd: HWND) -> system_status::SystemStatus {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const App;
     if ptr.is_null() {
@@ -416,6 +426,34 @@ pub(crate) unsafe fn toggle_do_not_disturb(hwnd: HWND) -> bool {
         let _ = app.gpu.render(&app.dock);
     }
     control_center::refresh_do_not_disturb(next);
+    next
+}
+
+pub(crate) unsafe fn toggle_hide_desktop_icons(hwnd: HWND) -> bool {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+    if ptr.is_null() {
+        return false;
+    }
+    let app = &mut *ptr;
+    let prev_saved = app.saved_settings;
+    let prev_effective = app.settings.hide_desktop_icons;
+    let next = !prev_effective;
+    app.saved_settings.hide_desktop_icons = next;
+    app.settings.hide_desktop_icons = next;
+    desktop_icons::set_hidden(next);
+    if let Err(error) = settings::save(&app.saved_settings) {
+        app.saved_settings = prev_saved;
+        app.settings.hide_desktop_icons = prev_effective;
+        desktop_icons::set_hidden(prev_effective);
+        show_error(
+            hwnd,
+            "保存桌面图标设置失败",
+            io_error("保存桌面图标设置", error),
+        );
+        return prev_effective;
+    }
+    reconcile_watchdog(app);
+    control_center::refresh_hide_desktop_icons(next);
     next
 }
 
@@ -501,13 +539,37 @@ fn compose_items(
     ))
 }
 
+fn trash_item_with_windows(windows: Vec<dock::RunningWindowRef>) -> dock::DockItem {
+    let mut item = apps::trash_item();
+    item.hwnd = windows.first().map(|window| window.hwnd);
+    item.windows = windows;
+    item
+}
+
 fn compose_items_with_pinned(
     mut pinned: Vec<dock::DockItem>,
     running: &[windows_list::RunningWindow],
     settings: &settings::Settings,
     registry: &agent_state::AgentRegistry,
 ) -> Vec<dock::DockItem> {
-    let unpinned = merge_running_groups(&mut pinned, windows_list::group_by_application(running));
+    let mut trash_windows = Vec::new();
+    let mut regular_running_windows = Vec::with_capacity(running.len());
+    for window in running {
+        if settings.trash_enabled
+            && trash::is_recycle_bin_window(window.exe_path.as_deref(), &window.title)
+        {
+            trash_windows.push(dock::RunningWindowRef {
+                hwnd: window.hwnd,
+                title: window.title.clone(),
+            });
+        } else {
+            regular_running_windows.push(window.clone());
+        }
+    }
+    let unpinned = merge_running_groups(
+        &mut pinned,
+        windows_list::group_by_application(&regular_running_windows),
+    );
     if !settings.agent_zone_enabled {
         for item in &mut pinned {
             item.agent = None;
@@ -526,7 +588,7 @@ fn compose_items_with_pinned(
         }
         items.extend([apps::system_tray_item(), apps::control_item()]);
         if settings.trash_enabled {
-            items.push(apps::trash_item());
+            items.push(trash_item_with_windows(trash_windows));
         }
         return items;
     }
@@ -633,7 +695,7 @@ fn compose_items_with_pinned(
     }
     items.extend([apps::system_tray_item(), apps::control_item()]);
     if settings.trash_enabled {
-        items.push(apps::trash_item());
+        items.push(trash_item_with_windows(trash_windows));
     }
     items
 }
@@ -941,6 +1003,13 @@ fn title_group_matches(
                     item.path.clone().unwrap_or_else(|| item.label.clone()),
                     group.key.clone(),
                 ));
+            }
+        }
+    }
+    if items.iter().any(|item| item.role == dock::ItemRole::Trash) {
+        for window in running {
+            if trash::is_recycle_bin_window(window.exe_path.as_deref(), &window.title) {
+                matches.push(("trash".to_string(), format!("hwnd:{}", window.hwnd)));
             }
         }
     }
@@ -3841,6 +3910,26 @@ unsafe fn activate_live_running_window(owner: HWND, app: &mut App, index: usize)
     true
 }
 
+unsafe fn activate_live_trash_window(owner: HWND, app: &mut App, index: usize) -> bool {
+    let running = windows_list::enumerate_sorted();
+    let trash_windows: Vec<dock::RunningWindowRef> = running
+        .iter()
+        .filter(|window| trash::is_recycle_bin_window(window.exe_path.as_deref(), &window.title))
+        .map(|window| dock::RunningWindowRef {
+            hwnd: window.hwnd,
+            title: window.title.clone(),
+        })
+        .collect();
+    if trash_windows.is_empty() {
+        launch_anim::discard();
+        return false;
+    }
+    app.dock.items[index].hwnd = trash_windows.first().map(|window| window.hwnd);
+    app.dock.items[index].windows = trash_windows;
+    click_rediscovered_window(owner, app, index, &running);
+    true
+}
+
 unsafe fn click_rediscovered_window(
     owner: HWND,
     app: &mut App,
@@ -4343,8 +4432,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     let kind = app.dock.items[i].kind;
                     let is_agent = app.settings.agent_zone_enabled && app.dock.items[i].is_agent();
                     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                    let app_slot = matches!(role, dock::ItemRole::Running | dock::ItemRole::Pinned);
-                    let new_instance = should_launch_new_instance(kind, shift, path.is_some());
+                    let app_slot = matches!(
+                        role,
+                        dock::ItemRole::Running | dock::ItemRole::Pinned | dock::ItemRole::Trash
+                    );
+                    let new_instance = if role == dock::ItemRole::Trash {
+                        shift
+                    } else {
+                        should_launch_new_instance(kind, shift, path.is_some())
+                    };
                     if !app_slot || new_instance || (is_agent && shift) {
                         launch_anim::discard();
                     }
@@ -4444,13 +4540,24 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             app.dock.bump(i);
                             app.animating = true;
                         }
-                        dock::ItemRole::Trash => match trash::open() {
-                            Ok(()) => {
+                        dock::ItemRole::Trash => {
+                            if new_instance {
+                                match trash::open() {
+                                    Ok(()) => trigger_cold_launch_feedback(hwnd, app, i, None),
+                                    Err(error) => show_error(hwnd, "打开废纸篓失败", error),
+                                }
+                            } else if animated_toggle_or_activate_item_windows(hwnd, app, i) {
+                                hide_running_preview(app);
                                 app.dock.bump(i);
                                 app.animating = true;
+                            } else if activate_live_trash_window(hwnd, app, i) {
+                            } else {
+                                match trash::open() {
+                                    Ok(()) => trigger_cold_launch_feedback(hwnd, app, i, None),
+                                    Err(error) => show_error(hwnd, "打开废纸篓失败", error),
+                                }
                             }
-                            Err(error) => show_error(hwnd, "打开废纸篓失败", error),
-                        },
+                        }
                         dock::ItemRole::Overflow => show_overflow(hwnd, app),
                         dock::ItemRole::Divider | dock::ItemRole::AgentDivider => {}
                     }
@@ -4997,6 +5104,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 sync_keep_awake(app);
                 control_center::refresh_do_not_disturb(app.settings.do_not_disturb);
+                control_center::refresh_hide_desktop_icons(app.settings.hide_desktop_icons);
                 let glow_changed = sync_edge_glow(app);
                 if previous_theme != app.dock.theme || previous_style != app.dock.style {
                     // Popups snapshot their owner's palette. Reopen them on the new
@@ -5253,6 +5361,7 @@ mod tests {
         for lookup in [
             "unsafe fn activate_live_pinned_window(",
             "unsafe fn activate_live_running_window(",
+            "unsafe fn activate_live_trash_window(",
         ] {
             assert!(body(lookup).contains("click_rediscovered_window(owner, app, index, &running)"));
         }
@@ -5351,6 +5460,48 @@ mod tests {
                 assert_eq!(suffix, ["更多应用", "系统托盘", "控制中心"]);
             }
         }
+    }
+
+    #[test]
+    fn recycle_bin_explorer_windows_attach_to_trash_slot() {
+        let running = vec![
+            windows_list::RunningWindow {
+                hwnd: 101,
+                title: "回收站 - 文件资源管理器".to_string(),
+                exe_path: Some(r"C:\Windows\explorer.exe".to_string()),
+                app_id: None,
+            },
+            windows_list::RunningWindow {
+                hwnd: 202,
+                title: "文档 - 文件资源管理器".to_string(),
+                exe_path: Some(r"C:\Windows\explorer.exe".to_string()),
+                app_id: None,
+            },
+        ];
+        let settings = settings::Settings {
+            trash_enabled: true,
+            ..Default::default()
+        };
+        let items = compose_items_with_pinned(
+            Vec::new(),
+            &running,
+            &settings,
+            &agent_state::AgentRegistry::default(),
+        );
+        let trash = items
+            .iter()
+            .find(|item| item.role == dock::ItemRole::Trash)
+            .expect("trash slot present");
+        assert_eq!(trash.hwnd, Some(101));
+        assert_eq!(trash.windows.len(), 1);
+        assert!(trash.has_active_indicator());
+
+        let explorer = items
+            .iter()
+            .find(|item| item.role == dock::ItemRole::Running)
+            .expect("normal explorer folder stays separate");
+        assert_eq!(explorer.windows.len(), 1);
+        assert_eq!(explorer.windows[0].hwnd, 202);
     }
 
     fn pinned_item(label: &str, path: &str) -> dock::DockItem {

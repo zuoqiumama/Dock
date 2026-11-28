@@ -725,7 +725,8 @@ impl Dock {
             && title
                 .to_ascii_lowercase()
                 .contains(&label.to_ascii_lowercase());
-        if path_matches || title_matches {
+        let trash_matches = lb.key == ItemKey::Trash && crate::trash::is_recycle_bin_title(title);
+        if path_matches || title_matches || trash_matches {
             lb.finishing = true;
             true
         } else {
@@ -2322,6 +2323,23 @@ mod layout_regression_tests {
         );
         dock.preferences.reduce_motion = true;
         assert!(!dock.tick());
+        assert!(!dock.has_launch_bounce());
+    }
+
+    #[test]
+    fn trash_launch_bounce_finishes_when_recycle_bin_window_opens() {
+        let trash = crate::apps::trash_item();
+        let mut dock = seeded(vec![start(), trash.clone()]);
+        dock.start_launch_bounce(trash.key(), None, trash.label);
+        assert!(dock.has_launch_bounce());
+        assert!(dock.finish_launch_bounce_if_matches(
+            Some(r"C:\Windows\explorer.exe"),
+            "回收站 - 文件资源管理器"
+        ));
+        assert!(dock.has_launch_bounce());
+        dock.slots[1].bounce = 0.0;
+        dock.last = Instant::now() - Duration::from_millis(16);
+        dock.tick();
         assert!(!dock.has_launch_bounce());
     }
 }

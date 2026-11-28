@@ -38,7 +38,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::agent_state::{self, AgentSession, AgentState, SessionSource};
 use crate::glass::Glass;
-use crate::theme::{AgentTheme, SurfaceTheme, ThemePreset};
+use crate::panel_chrome::{color_alpha, draw_glass_shell, draw_hairline};
+use crate::theme::{AgentTheme, PanelPalette, SurfaceTheme};
 
 const MAX_RESULTS: usize = 24;
 const MAX_VISIBLE_ROWS: usize = 8;
@@ -373,7 +374,6 @@ struct SpotlightLayout {
     width: f32,
     height: f32,
     radius: f32,
-    header: D2D_RECT_F,
     search_icon: D2D_RECT_F,
     query_box: D2D_RECT_F,
     count_box: D2D_RECT_F,
@@ -384,7 +384,8 @@ struct SpotlightLayout {
 }
 
 fn spotlight_scale(native_dpi: f32, work_w: i32, work_h: i32) -> f32 {
-    let max_h = HEADER_H + ROWS_PAD_Y * 2.0 + MAX_VISIBLE_ROWS as f32 * (ROW_H + ROW_GAP) + FOOTER_H;
+    let max_h =
+        HEADER_H + ROWS_PAD_Y * 2.0 + MAX_VISIBLE_ROWS as f32 * (ROW_H + ROW_GAP) + FOOTER_H;
     native_dpi
         .max(0.5)
         .min((work_w - WORK_MARGIN * 2).max(200) as f32 / SPOTLIGHT_W)
@@ -396,15 +397,20 @@ fn spotlight_layout(visible_rows: usize, dpi: f32, radius: f32) -> SpotlightLayo
     let width = s(SPOTLIGHT_W);
     let header_h = s(HEADER_H);
     let pad_x = s(PAD_X);
-    let rows_count = visible_rows.clamp(1, MAX_VISIBLE_ROWS);
+    let clamped = visible_rows.min(MAX_VISIBLE_ROWS);
+    let rows_count = clamped.max(1);
     let row_h = s(ROW_H);
     let row_gap = s(ROW_GAP);
     let rows_pad_y = s(ROWS_PAD_Y);
     let footer_h = s(FOOTER_H);
 
-    let header = rect(0.0, 0.0, width, header_h);
     let search_icon = rect(pad_x, s(8.0), pad_x + s(28.0), header_h - s(8.0));
-    let count_box = rect(width - pad_x - s(76.0), s(8.0), width - pad_x, header_h - s(8.0));
+    let count_box = rect(
+        width - pad_x - s(76.0),
+        s(8.0),
+        width - pad_x,
+        header_h - s(8.0),
+    );
     let query_box = rect(
         search_icon.right + s(6.0),
         s(10.0),
@@ -413,9 +419,9 @@ fn spotlight_layout(visible_rows: usize, dpi: f32, radius: f32) -> SpotlightLayo
     );
     let divider_y = header_h;
 
-    let mut rows = Vec::with_capacity(visible_rows);
+    let mut rows = Vec::with_capacity(clamped);
     let mut y = divider_y + rows_pad_y;
-    for _ in 0..visible_rows {
+    for _ in 0..clamped {
         rows.push(rect(pad_x * 0.65, y, width - pad_x * 0.65, y + row_h));
         y += row_h + row_gap;
     }
@@ -435,7 +441,6 @@ fn spotlight_layout(visible_rows: usize, dpi: f32, radius: f32) -> SpotlightLayo
         width,
         height,
         radius: (radius * dpi).min(24.0 * dpi),
-        header,
         search_icon,
         query_box,
         count_box,
@@ -484,8 +489,8 @@ struct Palette {
     tag_fmt: IDWriteTextFormat,
     hint_fmt: IDWriteTextFormat,
     glyph_fmt: IDWriteTextFormat,
-    theme: ThemePreset,
     material: SurfaceTheme,
+    palette: PanelPalette,
     agent_palette: AgentTheme,
     dpi: f32,
     anchor_x: i32,
@@ -836,7 +841,7 @@ fn clamp_scroll(state: &mut Palette) {
 
 unsafe fn resize_to_content(hwnd: HWND, state: &mut Palette) {
     let visible = state.filtered.len().min(MAX_VISIBLE_ROWS);
-    let next = spotlight_layout(visible, state.dpi, state.material.radius);
+    let next = spotlight_layout(visible, state.dpi, state.palette.radius);
     let w_i = next.width.round() as i32;
     let h_i = next.height.round() as i32;
     let prev_w = state.layout.width.round() as i32;
@@ -871,9 +876,10 @@ unsafe fn resize_to_content(hwnd: HWND, state: &mut Palette) {
         );
         return;
     }
-    let _ = state
-        .glass
-        .update_backdrop((0.0, 0.0, w_i as f32, h_i as f32), state.layout.radius, 1.0);
+    let _ =
+        state
+            .glass
+            .update_backdrop((0.0, 0.0, w_i as f32, h_i as f32), state.layout.radius, 1.0);
 }
 
 unsafe fn request_visible_icons(hwnd: HWND, state: &mut Palette) {
@@ -1030,54 +1036,27 @@ unsafe fn render(hwnd: HWND, state: &mut Palette) {
     let dc = state.glass.dc();
     let dpi = state.dpi;
     let s = |v: f32| v * dpi;
-    let mat = state.material;
-    let light = state.theme.is_light();
-    let has_backdrop = state.glass.has_backdrop();
-    let bg_alpha = if state.theme == ThemePreset::Contrast {
-        1.0
-    } else if has_backdrop {
-        if light {
-            0.64
-        } else {
-            0.68
-        }
-    } else {
-        0.96
-    };
+    let pal = state.palette;
+    let has_backdrop = pal.uses_backdrop && state.glass.has_backdrop();
 
     dc.BeginDraw();
     dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
 
-    let card = rect(
-        0.5 * dpi,
-        0.5 * dpi,
-        state.layout.width - 0.5 * dpi,
-        state.layout.height - 0.5 * dpi,
-    );
-    fill_round(
+    draw_glass_shell(
         dc,
         &state.brush,
-        card,
-        state.layout.radius,
-        rgba(mat.rgb.0, mat.rgb.1, mat.rgb.2, bg_alpha),
-    );
-    stroke_round(
-        dc,
-        &state.brush,
-        card,
-        state.layout.radius,
+        state.layout.width,
+        state.layout.height,
         dpi,
-        rgba(
-            mat.border_rgb.0,
-            mat.border_rgb.1,
-            mat.border_rgb.2,
-            mat.border_alpha * 0.72,
-        ),
+        &pal,
+        has_backdrop,
     );
 
-    let ink = rgba(mat.text_rgb.0, mat.text_rgb.1, mat.text_rgb.2, 1.0);
-    let muted = rgba(mat.muted_rgb.0, mat.muted_rgb.1, mat.muted_rgb.2, 0.92);
-    let accent = rgba(mat.accent_rgb.0, mat.accent_rgb.1, mat.accent_rgb.2, 1.0);
+    let ink = color_alpha(pal.text_rgb, 1.0);
+    let muted = color_alpha(pal.muted_rgb, 0.94);
+    let accent = color_alpha(pal.accent_rgb, 1.0);
+    let sel_ink = color_alpha(pal.selection_text_rgb, 1.0);
+    let sel_sub = color_alpha(pal.selection_text_rgb, 0.84);
 
     // Header: search icon, live query + selection + caret, result counter
     draw_text(
@@ -1100,14 +1079,17 @@ unsafe fn render(hwnd: HWND, state: &mut Palette) {
             "搜索应用、窗口、Agent 或输入算式…",
             &state.query_fmt,
             qb,
-            rgba(mat.muted_rgb.0, mat.muted_rgb.1, mat.muted_rgb.2, 0.72),
+            color_alpha(pal.muted_rgb, 0.72),
             false,
         );
     } else {
         let chars = wide(&query);
         let q_w = (qb.right - qb.left).max(1.0);
         let q_h = (qb.bottom - qb.top).max(1.0);
-        if let Ok(layout) = state.dwrite.CreateTextLayout(&chars, &state.query_fmt, q_w, q_h) {
+        if let Ok(layout) = state
+            .dwrite
+            .CreateTextLayout(&chars, &state.query_fmt, q_w, q_h)
+        {
             let (sel_start, sel_end) = read_edit_selection(state.edit);
             let len = chars.len() as u32;
             let s0 = sel_start.min(len);
@@ -1130,7 +1112,7 @@ unsafe fn render(hwnd: HWND, state: &mut Palette) {
                     &state.brush,
                     sel_rc,
                     s(4.0),
-                    rgba(mat.accent_rgb.0, mat.accent_rgb.1, mat.accent_rgb.2, 0.28),
+                    color_alpha(pal.accent_rgb, 0.28),
                 );
             }
             caret_x = (qb.left + x1).clamp(qb.left, qb.right - s(2.0));
@@ -1138,7 +1120,6 @@ unsafe fn render(hwnd: HWND, state: &mut Palette) {
         draw_text(dc, &state.brush, &query, &state.query_fmt, qb, ink, false);
     }
 
-    // Crisp caret when EDIT holds focus.
     if windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == state.edit {
         state.brush.SetColor(&accent);
         dc.FillRectangle(
@@ -1155,35 +1136,41 @@ unsafe fn render(hwnd: HWND, state: &mut Palette) {
 
     if !state.filtered.is_empty() {
         let count_text = format!("{} 项", state.filtered.len());
+        let cb = state.layout.count_box;
+        let pill = rect(
+            cb.right - s(54.0),
+            cb.top + s(9.0),
+            cb.right,
+            cb.bottom - s(9.0),
+        );
+        fill_round(
+            dc,
+            &state.brush,
+            pill,
+            s(10.0),
+            color_alpha(pal.badge_off_rgb, pal.badge_off_alpha),
+        );
         draw_text(
             dc,
             &state.brush,
             &count_text,
-            &state.hint_fmt,
-            state.layout.count_box,
+            &state.tag_fmt,
+            pill,
             muted,
             false,
         );
     }
 
-    // Header divider
-    state.brush.SetColor(&rgba(
-        mat.muted_rgb.0,
-        mat.muted_rgb.1,
-        mat.muted_rgb.2,
-        mat.divider_alpha,
-    ));
-    dc.FillRectangle(
-        &rect(
-            s(PAD_X),
-            state.layout.divider_y,
-            state.layout.width - s(PAD_X),
-            state.layout.divider_y + dpi,
-        ),
+    draw_hairline(
+        dc,
         &state.brush,
+        (s(PAD_X), state.layout.width - s(PAD_X)),
+        state.layout.divider_y,
+        dpi,
+        &pal,
+        1.0,
     );
 
-    // Result rows or empty/loading hint
     if state.filtered.is_empty() {
         let msg = if state.pending.is_some() {
             "正在索引应用与窗口…"
@@ -1212,31 +1199,38 @@ unsafe fn render(hwnd: HWND, state: &mut Palette) {
                     dc,
                     &state.brush,
                     *row_rc,
-                    s(11.0),
-                    rgba(
-                        mat.accent_rgb.0,
-                        mat.accent_rgb.1,
-                        mat.accent_rgb.2,
-                        mat.selected_alpha.max(0.18),
-                    ),
+                    s(10.5),
+                    color_alpha(pal.selection_rgb, 0.96),
                 );
             } else if is_hovered {
                 fill_round(
                     dc,
                     &state.brush,
                     *row_rc,
-                    s(11.0),
-                    rgba(mat.hover_rgb.0, mat.hover_rgb.1, mat.hover_rgb.2, mat.hover_alpha * 0.6),
+                    s(10.5),
+                    color_alpha(pal.module_rgb, pal.module_alpha * 0.85),
+                );
+                stroke_round(
+                    dc,
+                    &state.brush,
+                    *row_rc,
+                    s(10.5),
+                    dpi.max(1.0),
+                    color_alpha(pal.module_border_rgb, pal.module_border_alpha),
                 );
             }
 
             let icon_sz = s(ICON_BOX);
             let icon_top = row_rc.top + ((row_rc.bottom - row_rc.top) - icon_sz) * 0.5;
-            let icon_box = rect(row_rc.left + s(10.0), icon_top, row_rc.left + s(10.0) + icon_sz, icon_top + icon_sz);
+            let icon_box = rect(
+                row_rc.left + s(10.0),
+                icon_top,
+                row_rc.left + s(10.0) + icon_sz,
+                icon_top + icon_sz,
+            );
 
             draw_entry_icon(dc, state, entry, icon_box);
 
-            // Right-aligned category pill
             let tag_w = s(if entry.category.chars().count() > 6 {
                 104.0
             } else {
@@ -1254,11 +1248,13 @@ unsafe fn render(hwnd: HWND, state: &mut Palette) {
                 dc,
                 &state.brush,
                 tag_rc,
-                s(7.0),
-                if is_accent_tag {
-                    rgba(mat.accent_rgb.0, mat.accent_rgb.1, mat.accent_rgb.2, 0.22)
+                s(7.5),
+                if is_selected {
+                    color_alpha(pal.selection_text_rgb, 0.20)
+                } else if is_accent_tag {
+                    color_alpha(pal.accent_rgb, 0.16)
                 } else {
-                    rgba(mat.muted_rgb.0, mat.muted_rgb.1, mat.muted_rgb.2, 0.12)
+                    color_alpha(pal.badge_off_rgb, pal.badge_off_alpha)
                 },
             );
             draw_text(
@@ -1267,11 +1263,16 @@ unsafe fn render(hwnd: HWND, state: &mut Palette) {
                 &entry.category,
                 &state.tag_fmt,
                 tag_rc,
-                if is_accent_tag { accent } else { muted },
+                if is_selected {
+                    color_alpha(pal.selection_text_rgb, 0.96)
+                } else if is_accent_tag {
+                    accent
+                } else {
+                    muted
+                },
                 false,
             );
 
-            // Title & subtitle
             let text_left = icon_box.right + s(12.0);
             let text_right = tag_rc.left - s(10.0);
             let mid = (row_rc.top + row_rc.bottom) * 0.5;
@@ -1281,7 +1282,7 @@ unsafe fn render(hwnd: HWND, state: &mut Palette) {
                 &entry.label,
                 &state.title_fmt,
                 rect(text_left, row_rc.top + s(6.0), text_right, mid + s(2.0)),
-                ink,
+                if is_selected { sel_ink } else { ink },
                 false,
             );
             draw_text(
@@ -1290,27 +1291,44 @@ unsafe fn render(hwnd: HWND, state: &mut Palette) {
                 &entry.detail,
                 &state.detail_fmt,
                 rect(text_left, mid + s(1.0), text_right, row_rc.bottom - s(5.0)),
-                muted,
+                if is_selected { sel_sub } else { muted },
                 false,
             );
         }
+
+        // Slim scroll indicator when results exceed visible rows
+        if state.filtered.len() > MAX_VISIBLE_ROWS {
+            if let (Some(first), Some(last)) = (state.layout.rows.first(), state.layout.rows.last())
+            {
+                let track_top = first.top + s(2.0);
+                let track_h = (last.bottom - s(2.0) - track_top).max(16.0);
+                let total = state.filtered.len() as f32;
+                let frac = (MAX_VISIBLE_ROWS as f32 / total).clamp(0.12, 1.0);
+                let thumb_h = track_h * frac;
+                let max_scroll =
+                    state.filtered.len().saturating_sub(MAX_VISIBLE_ROWS).max(1) as f32;
+                let thumb_top =
+                    track_top + (track_h - thumb_h) * (state.scroll as f32 / max_scroll);
+                let sx = state.layout.width - s(5.5);
+                fill_round(
+                    dc,
+                    &state.brush,
+                    rect(sx, thumb_top, sx + s(3.0), thumb_top + thumb_h),
+                    s(1.5),
+                    color_alpha(pal.muted_rgb, 0.35),
+                );
+            }
+        }
     }
 
-    // Footer bar
-    state.brush.SetColor(&rgba(
-        mat.muted_rgb.0,
-        mat.muted_rgb.1,
-        mat.muted_rgb.2,
-        mat.divider_alpha * 0.75,
-    ));
-    dc.FillRectangle(
-        &rect(
-            s(PAD_X),
-            state.layout.footer.top,
-            state.layout.width - s(PAD_X),
-            state.layout.footer.top + dpi,
-        ),
+    draw_hairline(
+        dc,
         &state.brush,
+        (s(PAD_X), state.layout.width - s(PAD_X)),
+        state.layout.footer.top,
+        dpi,
+        &pal,
+        0.8,
     );
     let hint = if state
         .filtered
@@ -1327,7 +1345,7 @@ unsafe fn render(hwnd: HWND, state: &mut Palette) {
         hint,
         &state.hint_fmt,
         state.layout.footer,
-        rgba(mat.muted_rgb.0, mat.muted_rgb.1, mat.muted_rgb.2, 0.78),
+        color_alpha(pal.muted_rgb, 0.80),
         false,
     );
 
@@ -1567,7 +1585,10 @@ unsafe extern "system" fn key_subclass_proc(
         }
         return LRESULT(0);
     }
-    if matches!(msg, WM_KEYUP | WM_LBUTTONUP | WM_SETFOCUS | WM_KILLFOCUS | EM_SETSEL) {
+    if matches!(
+        msg,
+        WM_KEYUP | WM_LBUTTONUP | WM_SETFOCUS | WM_KILLFOCUS | EM_SETSEL
+    ) {
         if let Ok(parent) = GetParent(hwnd) {
             let _ = PostMessageW(parent, WM_PALETTE_SYNC_CARET, WPARAM(0), LPARAM(0));
         }
@@ -1689,13 +1710,14 @@ unsafe fn open(owner: HWND, agent_sessions: Vec<AgentSession>) {
 
     let theme = crate::dock_theme(owner);
     let material = theme.surface();
+    let palette = theme.panel_palette();
     let agent_palette = theme.agent_palette();
     let agent_entries = agent_command_entries(&agent_sessions);
     let initial_filtered = filter_entries(&agent_entries, "", MAX_RESULTS);
     let initial_layout = spotlight_layout(
         initial_filtered.len().min(MAX_VISIBLE_ROWS),
         dpi,
-        material.radius,
+        palette.radius,
     );
 
     let win_w = initial_layout.width.round() as i32;
@@ -1773,15 +1795,31 @@ unsafe fn open(owner: HWND, agent_sessions: Vec<AgentSession>) {
         Ok(glyph_fmt),
     ) = (
         crate::panel_chrome::icon_format(&dwrite, 16.0 * dpi),
-        make(17.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING),
         make(
-            13.5,
+            crate::panel_chrome::FONT_TITLE,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        ),
+        make(
+            crate::panel_chrome::FONT_BODY,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         ),
-        make(11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING),
-        make(10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER),
-        make(11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING),
+        make(
+            crate::panel_chrome::FONT_CAPTION,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        ),
+        make(
+            crate::panel_chrome::FONT_MICRO,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        ),
+        make(
+            crate::panel_chrome::FONT_CAPTION,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        ),
         dwrite.CreateTextFormat(
             w!("Segoe UI Emoji"),
             None,
@@ -1832,8 +1870,8 @@ unsafe fn open(owner: HWND, agent_sessions: Vec<AgentSession>) {
         tag_fmt,
         hint_fmt,
         glyph_fmt,
-        theme,
         material,
+        palette,
         agent_palette,
         dpi,
         anchor_x,
@@ -1909,9 +1947,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     state.icon_rx = None;
                     let dc = state.glass.dc();
                     for (key, path) in results {
-                        if !state.icons.contains_key(&key) {
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            state.icons.entry(key)
+                        {
                             if let Some(bmp) = crate::drawer_icons::load_icon_bitmap(dc, &path) {
-                                state.icons.insert(key, bmp);
+                                entry.insert(bmp);
                             }
                         }
                     }
@@ -2224,7 +2264,7 @@ mod tests {
         for rows in [0usize, 1, 5, 8, 12] {
             for dpi in [0.75f32, 1.0, 1.5, 2.0] {
                 let lay = spotlight_layout(rows, dpi, 20.0);
-                assert_eq!(lay.rows.len(), rows);
+                assert_eq!(lay.rows.len(), rows.min(MAX_VISIBLE_ROWS));
                 assert!(lay.query_box.right > lay.query_box.left);
                 assert!(lay.footer.bottom <= lay.height);
                 for rc in &lay.rows {

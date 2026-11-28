@@ -6,13 +6,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use windows::core::w;
-use windows::Win32::Foundation::{CloseHandle, BOOL, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, FreeLibrary, BOOL, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND, LPARAM, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::IO::DeviceIoControl;
-use windows::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 const IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS: u32 = 0x0023_0494;
@@ -263,7 +265,8 @@ impl Backend {
             let _ = FreeLibrary(lib);
             return None;
         }
-        let mut monitors: Vec<PhysicalMonitor> = (0..count).map(|_| PhysicalMonitor::default()).collect();
+        let mut monitors: Vec<PhysicalMonitor> =
+            (0..count).map(|_| PhysicalMonitor::default()).collect();
         if !get_monitors(monitor, count, monitors.as_mut_ptr()).as_bool() {
             let _ = FreeLibrary(lib);
             return None;

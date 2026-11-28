@@ -453,7 +453,7 @@ pub unsafe fn show(
 
     let face = wide("Microsoft YaHei UI");
     let font = CreateFontW(
-        -scaled(13, dpi),
+        -scaled(crate::panel_chrome::FONT_BODY as i32, dpi),
         0,
         0,
         0,
@@ -755,12 +755,12 @@ unsafe fn draw_icon_fallback(
     SetTextColor(hdc, material_color(material.text_rgb));
 }
 
-/// Draw a filled red circle with a white "×" — the per-window close button.
+/// Draw a filled macOS traffic-light red circle with a crisp white "×" — the per-window close button.
 unsafe fn draw_close_button(hdc: HDC, rc: RECT, hot: bool, dpi: f32) {
     let fill = if hot {
-        rgb(245, 95, 95)
+        rgb(255, 59, 48)
     } else {
-        rgb(214, 78, 78)
+        rgb(255, 95, 86)
     };
     let brush = CreateSolidBrush(fill);
     let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
