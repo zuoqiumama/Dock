@@ -23,7 +23,10 @@ use windows::Win32::System::Power::{
     GetSystemPowerStatus, SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
     EXECUTION_STATE, SYSTEM_POWER_STATUS,
 };
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::{
+    RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -34,7 +37,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, HWND_BROADCAST, SW_SHOWNORMAL, WM_INPUTLANGCHANGEREQUEST,
+    PostMessageW, SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL,
+    WM_INPUTLANGCHANGEREQUEST, WM_SETTINGCHANGE,
 };
 
 /// Master volume of the default playback endpoint. Held open while the panel is up
@@ -1101,6 +1105,80 @@ pub fn open_power_settings() {
 
 pub fn open_date_time_settings() {
     open_uri("ms-settings:dateandtime");
+}
+
+pub fn open_privacy_microphone_settings() {
+    open_uri("ms-settings:privacy-microphone");
+}
+
+pub fn open_privacy_camera_settings() {
+    open_uri("ms-settings:privacy-webcam");
+}
+
+const PERSONALIZE_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+
+/// True when Windows app light theme is enabled (`AppsUseLightTheme != 0`).
+pub fn system_uses_light_theme() -> bool {
+    unsafe {
+        let sub = wide(PERSONALIZE_KEY);
+        let val = wide("AppsUseLightTheme");
+        let mut light = 1u32;
+        let mut bytes = std::mem::size_of_val(&light) as u32;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            PCWSTR(val.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut light as *mut _ as *mut c_void),
+            Some(&mut bytes),
+        );
+        status != windows::Win32::Foundation::ERROR_SUCCESS || light != 0
+    }
+}
+
+/// Toggle Windows light/dark theme (`AppsUseLightTheme` and `SystemUsesLightTheme`)
+/// and notify top-level shells asynchronously so the UI never stalls.
+pub fn set_system_light_theme(light: bool) -> bool {
+    unsafe {
+        let sub = wide(PERSONALIZE_KEY);
+        let val_apps = wide("AppsUseLightTheme");
+        let val_sys = wide("SystemUsesLightTheme");
+        let data = u32::from(light);
+        let bytes = std::mem::size_of_val(&data) as u32;
+        let ok_apps = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            PCWSTR(val_apps.as_ptr()),
+            REG_DWORD.0,
+            Some(&data as *const _ as *const c_void),
+            bytes,
+        ) == windows::Win32::Foundation::ERROR_SUCCESS;
+        let _ = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            PCWSTR(val_sys.as_ptr()),
+            REG_DWORD.0,
+            Some(&data as *const _ as *const c_void),
+            bytes,
+        );
+        if ok_apps {
+            std::thread::spawn(|| {
+                let param = wide("ImmersiveColorSet");
+                let mut _result = 0usize;
+                let _ = SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    WPARAM(0),
+                    LPARAM(param.as_ptr() as isize),
+                    SMTO_ABORTIFHUNG,
+                    500,
+                    Some(&mut _result),
+                );
+            });
+        }
+        ok_apps
+    }
 }
 
 fn key_event(vk: VIRTUAL_KEY, up: bool) -> INPUT {

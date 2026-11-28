@@ -45,6 +45,8 @@ FeatherDock 是 Windows 10+ 的**超轻量原生任务栏 / Dock**，也是 Agen
 - Agent 空闲历史时间窗（`agent_history_minutes` 默认 30 分钟，五档设置）与稳定状态文案（`running`/`question`/`error`/`done`/`idle`）。
 - Agent 注意力与快捷操作第一批：命令面板搜索 Track B 会话、空查询跨 Agent 待办队列与「处理下一个待办」、会话右键跳转/已知/清除/目录操作，以及 Agent 右键「全部已知」「清除已完成」。
 - 隐身态边缘微光（`Waiting > Error > Running`）、Track B Running 自动防休眠与控制中心切换、Control 按钮悬停滚轮调音量、中键启动新实例、DWM 预览缩略图中键关闭并原位刷新、左键点击前台单窗最小化/还原，以及会话卡 `[项目名]` 前缀。
+- Spotlight 玻璃化命令面板（`HostBackdrop` 居中圆角玻璃悬浮窗、保留原生 `EDIT` 确保中文 IME、异步隔离图标与分类标签、内置纯内存表达式计算器）。
+- 控制中心高频补齐（屏幕亮度滑块、SMTC 媒体播放卡片、系统浅/深色一键切换、一键「勿扰」开关）与零轮询隐形系统微提示（麦克风/摄像头 `RegNotifyChangeKeyValue`、未充电低电量 `WM_POWERBROADCAST`、网络断开 `NotifyIpInterfaceChange`）。
 - DSH 原生生命周期适配器：独立 Host 插件直接订阅 `session/event`（含内部子 Agent 向顶层主会话聚合），真实 Running 已在本机实测；Antigravity/Codex 仍保留在待接入清单。
 
 「全部应用」「完整 UIA provider」「每屏独立 Dock」仍属于后续或暂不扩张项，不要误写为现有能力。
@@ -148,15 +150,14 @@ Waiting > Error > Running > Done > Idle
    - **可选 Squircle 统一图标底板（`uniform_icon_tiles`）**：为应用/快捷方式/文件图标提供可选的 macOS 连续圆角方砖底衬与柔和投影，解决 Windows 图标形状不一的问题。
    - **右侧独立「废纸篓 / 回收站」槽位（`trash_enabled`）**：位于 Dock 尾部控制区旁，通过 `SHQueryRecycleBinW` + Shell 通知切换空/满状态（零轮询），支持拖放文件移入回收站、左键打开回收站、右键「清空废纸篓」。
    - **Dock 启动弹跳与 Genie 最小化 / 还原动画（`launch_animation`）**：冷启动应用时沿用 macOS 物理抛物线持续弹跳（窗口出现后平稳落回基线，不闪烁占位假卡片）；已打开的后台窗口直接瞬间激活；最小化或从最小化还原时，通过 `PrintWindow`（`PW_RENDERFULLCONTENT`）+ 屏幕 `BitBlt` 回退捕获真实窗口像素并带圆角缓存（有界 LRU 缓存），在紧贴 Dock 下方的无所有者 DirectComposition + Direct2D 透明覆盖层上，将截图投影到 56 个共享边界的梯形，形成连续的 S 型 Genie 轮廓，配合 `DwmFlush()` 与作用域内 `DWMWA_TRANSITIONS_FORCEDISABLED` / 内存态 `SPI_SETANIMATION` 静默交接消除原生窗口动画碰撞与闪烁；主条点击在使用已有窗口列表或临时重新枚举窗口时遵循相同动效，按点击时的前台全屏状态与 `reduce_motion` 决定是否播放，新点击立即取消当前过渡不阻塞交互，静止零占用。
-2. **第二档：顶部超轻量状态栏与控制中心补齐。**
-   - **顶部超轻量 macOS 风格状态栏**：可选开关，纯原生 WinEvent 驱动，不注入其他进程抓取应用菜单。左侧提供系统入口与当前前台应用名；中间可选 SMTC 媒体/Agent 状态胶囊；右侧展示输入法、网络、蓝牙、音量、电量与分钟边界时钟，点击下拉现有控制中心并直达原生托盘/搜索；支持可选 `AppBar` 工作区避让，全屏期间彻底隐藏。
-   - **控制中心高频补齐与隐形系统微提示**：新增屏幕亮度滑块（打开时按需探测）、SMTC 媒体播放卡片（事件驱动、无播放自动收起）、系统浅/深色一键切换、一键「勿扰」开关（静音弹跳与边缘微光），以及零轮询的麦克风/摄像头占用（`RegNotifyChangeKeyValue`）、未充电低电量（`WM_POWERBROADCAST`）与网络断开（`NotifyIpInterfaceChange`）微状态点。
+2. **第二档：控制中心高频补齐与隐形系统微提示。**（主体代码已实现，待桌面构建与真机验收）
+   - 控制中心已新增屏幕亮度滑块（打开时按需探测）、SMTC 媒体播放卡片（事件驱动、无播放自动收起）、系统浅/深色一键切换、一键「勿扰」开关（静音弹跳与边缘微光），以及零轮询的麦克风/摄像头占用（`RegNotifyChangeKeyValue`）、未充电低电量（`WM_POWERBROADCAST`）与网络断开（`NotifyIpInterfaceChange`）微状态点。
 3. **第三档：核心面板 macOS 化升级与多屏补齐。**
-   - **Spotlight 玻璃化改版**：命令面板升级为居中大圆角 `HostBackdrop` 玻璃悬浮框（保留原生 `EDIT` 确保中文 IME 稳定），每行展示应用图标与分类标签，内建零 I/O 纯内存表达式计算器。
+   - **Spotlight 玻璃化改版**（主体代码已实现，待桌面构建与真机验收）：命令面板已升级为居中大圆角 `HostBackdrop` 玻璃悬浮框（保留原生 `EDIT` 确保中文 IME 稳定），每行展示应用图标与分类标签，内建零 I/O 纯内存表达式计算器。
    - **文件夹 Stack 视觉化网格弹层**：按需读取目录并异步加载缩略图，支持按最近修改时间倒序排序与条目右键「复制路径」。
    - **程序抽屉可选全屏 Launchpad 模式** + **多屏鼠标跟随唤出（`monitor = "cursor"`）**（在 `AutoHide` 模式下按需迁移唯一 Dock 窗口，不新增多屏 GPU 上下文）。
 
-**明确不做**：动态壁纸引擎（用户已有本地动态壁纸软件）、进程注入改全局菜单栏或红绿灯标题栏、重型窗口管理器、独立项目工作区/审批流转/聊天客户端、每屏独立 Dock、四边布局、任意脚本插件、复杂时间线/Token 大盘与全盘索引。稍后提醒、完整键盘焦点导航与可恢复设置作为低优先级备选按需评估。
+**明确不做**：动态壁纸引擎（用户已有本地动态壁纸软件）、进程注入改全局菜单栏或红绿灯标题栏、顶部灵动岛与系统 Toast 通知接管、重型窗口管理器、独立项目工作区/审批流转/聊天客户端、每屏独立 Dock、四边布局、任意脚本插件、复杂时间线/Token 大盘与全盘索引。稍后提醒、完整键盘焦点导航与可恢复设置作为低优先级备选按需评估。
 
 ### 当前验证策略
 
@@ -169,7 +170,12 @@ Waiting > Error > Running > Done > Idle
 | `src/main.rs` | 消息循环、窗口/DPI、弹层协调、GPU 恢复；先释放旧窗口合成目标再重建 |
 | `src/agent_state.rs` | Agent 识别、状态聚合、注意力投影、JSON、顺序、焦点、生命周期与 Tombstone |
 | `src/agent_popup.rs` | 会话卡布局、滚动、离开关闭、点击/右键与版本化会话命令 |
-| `src/command_palette.rs` | 普通搜索与 Agent 会话/待办快照；动作只提交稳定键给主窗口重解析 |
+| `src/command_palette.rs` | Glass `HostBackdrop` Spotlight 玻璃面板、应用图标与分类标签、Agent 会话/待办快照与计算器结果；动作只提交稳定键给主窗口重解析 |
+| `src/calc.rs` | 零 I/O 纯内存数学表达式计算器（Spotlight 内联计算） |
+| `src/control_center.rs` | 分页控制中心、亮度/音量滑块、主题与勿扰快捷开关、SMTC 媒体卡片与隐形状态提醒 |
+| `src/brightness.rs` | 控制中心打开时按需探测 `\\.\LCD` IOCTL 与 DDC/CI 屏幕亮度并合并写入 |
+| `src/media.rs` | 事件驱动 WinRT SMTC 媒体播放状态与 WIC 封面解码（仅控制中心打开时订阅） |
+| `src/system_status.rs` | 零轮询麦克风/摄像头占用（`RegNotifyChangeKeyValue`）、网络接口通知与未充电低电量状态聚合 |
 | `src/config.rs` / `src/settings.rs` | 配置兼容；后台只读，迁移和维护写回走明确入口 |
 | `src/preferences.rs` / `src/settings_window.rs` | 布局/外观设置窗口及历史时间窗草稿的预览、取消与保存路由 |
 | `src/dock.rs` / `src/render.rs` / `src/theme.rs` | 布局预算、命中包络、解耦形态与色板、角标跟随及溢出优先级 |
@@ -185,6 +191,7 @@ Waiting > Error > Running > Done > Idle
 
 - 菜单、分类编辑和异步扫描使用稳定 entry key；菜单打开期间合并刷新，销毁后的旧实例不得执行动作。
 - 命中区域由实际绘制基线、底部距离、跳动和放大包络推导。
+- 连点同一个单窗口应用时，最小化与还原从最近呈现的位置反向播放；点击其他应用时撤销旧窗口待执行的还原。图标弹起期间原槽位仍可点击。
 - 不提交用户配置、缓存、个人路径、日志、构建产物或本机工具链。
 - `THIRD_PARTY_NOTICES.md` 随发布说明保留。
 

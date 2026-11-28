@@ -417,6 +417,14 @@ fn icon_file_name(key: &str) -> String {
     format!("{}.bmp", &digest[..24])
 }
 
+/// Return the cached BMP path for `key` if it has already been extracted to disk.
+pub fn cached_bmp_path(key: &str) -> Option<PathBuf> {
+    let path = icon_cache_root()?.join(icon_file_name(key));
+    path.metadata()
+        .is_ok_and(|meta| meta.len() > 0)
+        .then_some(path)
+}
+
 /// The persistent per-dock icon cache directory. Keyed by dock PID so a crashed
 /// dock's leftovers never collide with a later instance's files.
 static ICON_CACHE_ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();

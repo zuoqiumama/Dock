@@ -333,6 +333,7 @@ pub struct Dock {
     pub strip_h: f32,
     pub uniform_icon_tiles: bool,
     pub trash_count: u64,
+    pub system_status: crate::system_status::SystemStatus,
     launch_bounce: Option<LaunchBounce>,
 }
 
@@ -530,6 +531,7 @@ impl Dock {
             strip_h: (6.0 * dpi).round().max(4.0),
             uniform_icon_tiles: false,
             trash_count: 0,
+            system_status: crate::system_status::SystemStatus::default(),
             launch_bounce: None,
         }
     }
@@ -649,7 +651,9 @@ impl Dock {
     /// Start the click hop for item `i`.
     pub fn bump(&mut self, i: usize) {
         if let Some(s) = self.slots.get_mut(i) {
-            s.bounce = 1.0;
+            if s.bounce == 0.0 {
+                s.bounce = 1.0;
+            }
         }
     }
 
@@ -681,7 +685,14 @@ impl Dock {
         else {
             return;
         };
-        self.slots[idx].bounce = 1.0;
+        if self
+            .launch_bounce
+            .as_ref()
+            .is_some_and(|bounce| bounce.key == key && !bounce.finishing)
+        {
+            return;
+        }
+        self.bump(idx);
         self.launch_bounce = Some(LaunchBounce {
             key,
             match_path,
@@ -1135,13 +1146,14 @@ impl Dock {
             let w = self.item_w(ic.idx) * ic.scale * ic.presence;
             // The icon's visual bottom follows the same animation offsets the renderer
             // applies: bounce up (`-bounce_y`) and enter rise (`+rise`).  The hit zone
-            // must track that movement so a click on the bouncing icon still registers.
+            // includes both its lifted top and its resting footprint so repeated clicks
+            // at the original pointer position still reach this slot during the hop.
             let rise = (1.0 - ic.presence) * ENTER_RISE * base;
             let icon_bottom = f.baseline - ic.bounce_y + rise;
             if x >= ic.cx - w / 2.0
                 && x <= ic.cx + w / 2.0
                 && y >= icon_bottom - w
-                && y <= icon_bottom
+                && y <= f.baseline + rise
             {
                 return Some(ic.idx);
             }
@@ -2209,6 +2221,24 @@ mod layout_regression_tests {
         assert!((parabolic_bounce(0.5) - 1.0).abs() < 1e-6);
         assert!((parabolic_bounce(0.25) - 0.75).abs() < 1e-6);
         assert!((parabolic_bounce(0.75) - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn repeated_clicks_keep_the_airborne_icon_and_resting_click_target() {
+        let mut dock = seeded(vec![pinned("Editor.exe", None)]);
+        let key = dock.items[0].key();
+        dock.start_launch_bounce(key.clone(), None, "Editor".into());
+        let deadline = dock.launch_bounce.as_ref().unwrap().deadline;
+        dock.slots[0].bounce = 0.5;
+        let frame = dock.frame();
+        assert_eq!(
+            dock.hit_test(frame.icons[0].cx, frame.baseline - 1.0),
+            Some(0)
+        );
+        dock.bump(0);
+        dock.start_launch_bounce(key, None, "Editor".into());
+        assert_eq!(dock.slots[0].bounce, 0.5);
+        assert_eq!(dock.launch_bounce.as_ref().unwrap().deadline, deadline);
     }
 
     #[test]

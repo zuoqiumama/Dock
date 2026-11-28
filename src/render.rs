@@ -1241,6 +1241,11 @@ pub unsafe fn draw(
                 | ItemRole::Trash
         ) {
             draw_system_button(dc, brush, dock, item.role, tile, p);
+            if item.role == ItemRole::Control {
+                if let Some(kind) = dock.system_status.dot_kind() {
+                    draw_control_status_dot(dc, brush, dock, tile, kind, p);
+                }
+            }
             continue;
         }
 
@@ -2319,6 +2324,61 @@ unsafe fn draw_drawer(
     );
 }
 
+fn system_status_dot_rgb(kind: crate::system_status::StatusDotKind) -> (f32, f32, f32) {
+    match kind {
+        crate::system_status::StatusDotKind::Camera => rgb8(48, 209, 88),
+        crate::system_status::StatusDotKind::Microphone => rgb8(255, 159, 10),
+        crate::system_status::StatusDotKind::LowBattery => rgb8(255, 69, 58),
+        crate::system_status::StatusDotKind::NetworkOffline => rgb8(245, 158, 11),
+    }
+}
+
+unsafe fn draw_control_status_dot(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    dock: &Dock,
+    tile: D2D_RECT_F,
+    kind: crate::system_status::StatusDotKind,
+    alpha: f32,
+) {
+    let dpi = dock.dpi.max(1.0);
+    let size = tile.right - tile.left;
+    let r = (size * 0.088).clamp(3.0 * dpi, 5.2 * dpi);
+    let halo_r = r + 1.4 * dpi;
+    let cx = tile.right - size * 0.14;
+    let cy = tile.top + size * 0.18;
+    let visual = dock.theme.visual();
+    let halo_alpha = if dock.theme == ThemePreset::Contrast {
+        alpha
+    } else {
+        0.92 * alpha
+    };
+    brush.SetColor(&color(
+        visual.pill_rgb.0,
+        visual.pill_rgb.1,
+        visual.pill_rgb.2,
+        halo_alpha,
+    ));
+    dc.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: halo_r,
+            radiusY: halo_r,
+        },
+        brush,
+    );
+    let rgb = system_status_dot_rgb(kind);
+    brush.SetColor(&color(rgb.0, rgb.1, rgb.2, alpha));
+    dc.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: r,
+            radiusY: r,
+        },
+        brush,
+    );
+}
+
 /// Borderless flat control switches: two pastel capsule toggles with cream knobs.
 unsafe fn draw_control(
     dc: &ID2D1DeviceContext,
@@ -2771,6 +2831,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn control_status_dot_colors_distinguish_all_kinds() {
+        use crate::system_status::StatusDotKind::*;
+        let colors = [
+            system_status_dot_rgb(Camera),
+            system_status_dot_rgb(Microphone),
+            system_status_dot_rgb(LowBattery),
+            system_status_dot_rgb(NetworkOffline),
+        ];
+        assert_ne!(colors[0], colors[1]);
+        assert_ne!(colors[1], colors[2]);
+        assert_ne!(colors[0], colors[2]);
+        assert!(colors[0].1 > colors[0].0); // Camera: green
+        assert!(colors[2].0 > colors[2].1); // LowBattery: red
     }
 
     #[test]

@@ -32,7 +32,7 @@ FeatherDock 是为 Windows 10+ 打造的**超轻量原生 Dock**，也是面向�
 - **macOS 质感与解耦外观**：支持 `pill`、`hairline`、`islands`、`shelf`、`tiles`、`fluent` 六种形态与 `glass`（暖瓷玻璃）、`compact`、`solid`、`macos`、`macos-dark`、`contrast` 六种配色自由组合；Windows 11 下启用 `HostBackdrop` 真背景模糊，支持跟随系统深浅色与可选 Squircle 统一图标底板。
 - **与 macOS 对齐的流畅动效**：冷启动应用时图标按重力抛物线持续弹跳（窗口出现后平稳落地），已打开的后台窗口零延迟直接聚焦；最小化与还原通过无注入真实窗口截图 + 56 梯形投影 Direct2D Genie S 型过渡与 `DwmFlush()` 同步交接，消除原生动画碰撞与闪烁。
 - **Agentic Dock 工作区**：独立右侧 Agent 分区，状态按 `Waiting > Error > Running > Done > Idle` 聚合，支持「知道了」、持久化「清除」、空闲历史时间窗、防休眠与跨 Agent 待办队列。
-- **完整日常效率套件**：实底程序抽屉（拼音/首字母检索与拖拽分类）、五页控制中心（音频/网络/蓝牙/输入法/电源）、`Ctrl+Alt+Space` 全局命令面板、文件夹 Stack、DWM 实时缩略图预览、右侧原生废纸篓与系统托盘面板唤出。
+- **完整日常效率套件**：实底程序抽屉（拼音/首字母检索与拖拽分类）、分页控制中心（音量/亮度/媒体播放/系统浅深色/勿扰/音频/网络/蓝牙/输入法/电源）与微状态提示点、`Ctrl+Alt+Space` 玻璃化 Spotlight 搜索与表达式计算器、文件夹 Stack、DWM 实时缩略图预览、右侧原生废纸篓与系统托盘面板唤出。
 - **安全隔离与异常恢复**：Shell 图标提取在独立助手进程中执行，防止第三方扩展拖垮主程序；异常退出后由同一 EXE 的 watchdog 自动恢复系统任务栏与桌面图标。
 
 ---

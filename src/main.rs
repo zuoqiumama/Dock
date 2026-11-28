@@ -14,6 +14,8 @@ mod apps;
 mod atomic;
 mod autostart;
 mod backdrop;
+mod brightness;
+mod calc;
 mod categories;
 mod command_palette;
 mod config;
@@ -33,6 +35,7 @@ mod glass;
 mod graphics;
 mod icons;
 mod launch_anim;
+mod media;
 mod menu_style;
 mod native_tray;
 mod panel_chrome;
@@ -43,6 +46,7 @@ mod settings;
 mod settings_window;
 mod single_instance;
 mod sysctl;
+mod system_status;
 mod taskbar;
 mod theme;
 mod trash;
@@ -209,6 +213,7 @@ struct App {
     keep_awake_guard: sysctl::ExecutionStateGuard,
     wheel_audio: Option<sysctl::AudioControl>,
     _trash_watcher: Option<trash::TrashWatcher>,
+    system_status_watcher: Option<system_status::SystemStatusWatcher>,
 }
 
 struct AppGuard(*mut App);
@@ -374,6 +379,44 @@ pub(crate) unsafe fn dock_keep_awake_status(hwnd: HWND) -> control_center::KeepA
     } else {
         current_keep_awake_status(&*ptr)
     }
+}
+
+pub(crate) unsafe fn dock_do_not_disturb(hwnd: HWND) -> bool {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const App;
+    !ptr.is_null() && (*ptr).settings.do_not_disturb
+}
+
+pub(crate) unsafe fn dock_system_status(hwnd: HWND) -> system_status::SystemStatus {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const App;
+    if ptr.is_null() {
+        system_status::SystemStatus::default()
+    } else {
+        (*ptr).dock.system_status
+    }
+}
+
+pub(crate) unsafe fn toggle_do_not_disturb(hwnd: HWND) -> bool {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+    if ptr.is_null() {
+        return false;
+    }
+    let app = &mut *ptr;
+    let prev_saved = app.saved_settings;
+    let prev_effective = app.settings.do_not_disturb;
+    let next = !prev_effective;
+    app.saved_settings.do_not_disturb = next;
+    app.settings.do_not_disturb = next;
+    if let Err(error) = settings::save(&app.saved_settings) {
+        app.saved_settings = prev_saved;
+        app.settings.do_not_disturb = prev_effective;
+        show_error(hwnd, "保存勿扰设置失败", io_error("保存勿扰设置", error));
+        return prev_effective;
+    }
+    if sync_edge_glow(app) && !app.expanded && !app.window_hidden {
+        let _ = app.gpu.render(&app.dock);
+    }
+    control_center::refresh_do_not_disturb(next);
+    next
 }
 
 pub(crate) unsafe fn cycle_keep_awake(hwnd: HWND) -> control_center::KeepAwakeStatus {
@@ -1447,6 +1490,7 @@ unsafe fn relayout_to_fit(hwnd: HWND, app: &mut App) -> Result<()> {
 unsafe fn recover_gpu(hwnd: HWND, app: &mut App) -> Result<()> {
     drawer::shutdown();
     control_center::shutdown();
+    command_palette::close();
     agent_popup::shutdown();
     launch_anim::shutdown();
     hide_running_preview(app);
@@ -1800,6 +1844,8 @@ fn run() -> Result<()> {
         // Track open windows event-driven (no polling) so the right zone stays live.
         let hooks = windows_list::install_hooks(hwnd);
         let trash_watcher = trash::TrashWatcher::register(hwnd);
+        let system_status_watcher = system_status::SystemStatusWatcher::start(hwnd);
+        dock.system_status = system_status_watcher.snapshot(sysctl::battery());
         let agent_watcher = agent_state::SessionDirWatcher::start(hwnd, initial_snapshot);
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let fullscreen_active = windows_list::is_fullscreen_present(monitor);
@@ -1854,6 +1900,7 @@ fn run() -> Result<()> {
             keep_awake_guard: sysctl::ExecutionStateGuard::default(),
             wheel_audio: None,
             _trash_watcher: trash_watcher,
+            system_status_watcher: Some(system_status_watcher),
         }));
         let _app_guard = AppGuard(app_ptr);
         // Ease toward the resting state: resident at the bottom by default, or
@@ -2024,6 +2071,7 @@ unsafe fn cleanup(app_ptr: *mut App) {
         (*app_ptr).agent_pids.clear();
         (*app_ptr).keep_awake_guard.set_active(false);
         (*app_ptr).wheel_audio = None;
+        (*app_ptr).system_status_watcher.take();
         (*app_ptr).shutting_down = true;
         preferences::close();
         command_palette::close();
@@ -2107,7 +2155,7 @@ unsafe fn open_content_raw(path: &str) -> Result<()> {
     }
 }
 
-unsafe fn copy_text_to_clipboard(owner: HWND, text: &str) -> Result<()> {
+pub(crate) unsafe fn copy_text_to_clipboard(owner: HWND, text: &str) -> Result<()> {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let memory = GlobalAlloc(GMEM_MOVEABLE, wide.len() * std::mem::size_of::<u16>())?;
     let destination = GlobalLock(memory);
@@ -2787,84 +2835,63 @@ unsafe fn animated_toggle_or_activate_item_windows(
         return false;
     };
     if !should_play_launch_animation(hwnd, app) {
+        launch_anim::discard();
         return toggle_or_activate_item_windows(&item);
     }
     let Some(icon_rect) = dock_icon_screen_rect(hwnd, app, index) else {
+        launch_anim::discard();
         return toggle_or_activate_item_windows(&item);
     };
-    let icon = app.gpu.icon_bitmap(index);
-    let single_target = if item.windows.len() == 1 {
-        Some(item.windows[0].hwnd)
-    } else if item.windows.is_empty() {
-        item.hwnd
-    } else {
-        None
+    let single_target = match item.windows.as_slice() {
+        [window] => Some(window.hwnd),
+        [] => item.hwnd,
+        _ => None,
     };
-    if let Some(raw) = single_target {
-        let target = HWND(raw as *mut core::ffi::c_void);
-        if IsWindow(target).as_bool() {
-            let is_iconic = IsIconic(target).as_bool();
-            let is_fg = windows_list::window_is_foreground_target(target, GetForegroundWindow());
-            match windows_list::single_window_click_action(is_iconic, is_fg) {
-                windows_list::SingleWindowClickAction::Minimize => {
-                    hide_running_preview(app);
-                    if launch_anim::start_minimize_to_dock(
-                        hwnd,
-                        raw,
-                        icon_rect,
-                        icon,
-                        app.dock.theme,
-                        app.dock.dpi,
-                    ) {
-                        app.animating = true;
-                        return true;
-                    }
-                    return windows_list::toggle_single_window(raw);
-                }
-                windows_list::SingleWindowClickAction::Restore => {
-                    hide_running_preview(app);
-                    if launch_anim::start_restore_from_dock(
-                        hwnd,
-                        raw,
-                        icon_rect,
-                        icon,
-                        app.dock.theme,
-                        app.dock.dpi,
-                    ) {
-                        app.animating = true;
-                        return true;
-                    }
-                    return windows_list::toggle_single_window(raw);
-                }
-                windows_list::SingleWindowClickAction::Focus => {
-                    // Already-open background window: focus immediately without an overlay
-                    // card, matching macOS zero-delay activation.
-                    return windows_list::activate_from_dock(raw);
-                }
-            }
-        }
-    }
     let foreground = GetForegroundWindow();
-    let foreground = (!foreground.is_invalid()).then_some(foreground.0 as isize);
-    let foreground_owned =
-        foreground.is_some_and(|raw| foreground_window_belongs_to_item(&item, raw));
-    for raw in activation_order_with_foreground_owned(&item, foreground, foreground_owned) {
+    let targets = if let Some(raw) = single_target.filter(|raw| IsWindow(HWND(*raw as _)).as_bool())
+    {
+        vec![raw]
+    } else {
+        let fg = (!foreground.is_invalid()).then_some(foreground.0 as isize);
+        let owned = fg.is_some_and(|raw| foreground_window_belongs_to_item(&item, raw));
+        activation_order_with_foreground_owned(&item, fg, owned)
+    };
+    use windows_list::SingleWindowClickAction::*;
+    for raw in targets {
         let target = HWND(raw as *mut core::ffi::c_void);
         if !IsWindow(target).as_bool() {
             continue;
         }
-        if IsIconic(target).as_bool() {
+        let iconic = IsIconic(target).as_bool();
+        let toggle = single_target == Some(raw);
+        if launch_anim::handle_window_click(raw, toggle, iconic) {
+            app.animating = true;
+            return true;
+        }
+
+        let foreground_target =
+            toggle && windows_list::window_is_foreground_target(target, foreground);
+        let action = windows_list::single_window_click_action(iconic, foreground_target);
+        if action != Focus {
             hide_running_preview(app);
-            if launch_anim::start_restore_from_dock(
+            let start = if action == Minimize {
+                launch_anim::start_minimize_to_dock
+            } else {
+                launch_anim::start_restore_from_dock
+            };
+            if start(
                 hwnd,
                 raw,
                 icon_rect,
-                icon.clone(),
+                app.gpu.icon_bitmap(index),
                 app.dock.theme,
                 app.dock.dpi,
             ) {
                 app.animating = true;
                 return true;
+            }
+            if toggle {
+                return windows_list::toggle_single_window(raw);
             }
         }
         if windows_list::activate_from_dock(raw) {
@@ -3555,6 +3582,7 @@ unsafe fn execute_agent_click_for_item(
                     }
                 }
                 hide_running_preview(app);
+                launch_anim::discard();
                 activate_popup_session(
                     hwnd,
                     app,
@@ -3572,6 +3600,7 @@ unsafe fn execute_agent_click_for_item(
             }
         }
         agent_state::AgentClickAction::TogglePopup => {
+            launch_anim::discard();
             if let Some(slot_idx) = index {
                 if agent_popup::active_agent().as_deref() == Some(agent_id.as_str()) {
                     let focused =
@@ -3777,6 +3806,7 @@ unsafe fn activate_live_pinned_window(owner: HWND, app: &mut App, index: usize) 
     let running = windows_list::enumerate_sorted();
     let groups = windows_list::group_by_application(&running);
     let Some(group) = unique_group_for_pinned(&app.dock.items[index], &groups) else {
+        launch_anim::discard();
         return false;
     };
 
@@ -3800,6 +3830,7 @@ unsafe fn activate_live_running_window(owner: HWND, app: &mut App, index: usize)
                 )
         })
     else {
+        launch_anim::discard();
         return false;
     };
 
@@ -4045,6 +4076,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             let source = HWND(wparam.0 as *mut core::ffi::c_void);
             if drawer::owns_window(source)
                 || control_center::owns_window(source)
+                || command_palette::owns_window(source)
                 || agent_popup::owns_window(source)
             {
                 if let Err(error) = recover_gpu(hwnd, app) {
@@ -4310,9 +4342,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     let path = app.dock.items[i].path.clone();
                     let kind = app.dock.items[i].kind;
                     let is_agent = app.settings.agent_zone_enabled && app.dock.items[i].is_agent();
-                    if is_agent && matches!(role, dock::ItemRole::Running | dock::ItemRole::Pinned)
-                    {
-                        handle_agent_left_click(hwnd, app, i, GetKeyState(VK_SHIFT.0 as i32) < 0);
+                    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    let app_slot = matches!(role, dock::ItemRole::Running | dock::ItemRole::Pinned);
+                    let new_instance = should_launch_new_instance(kind, shift, path.is_some());
+                    if !app_slot || new_instance || (is_agent && shift) {
+                        launch_anim::discard();
+                    }
+                    if is_agent && app_slot {
+                        handle_agent_left_click(hwnd, app, i, shift);
                         return LRESULT(0);
                     }
                     match role {
@@ -4327,11 +4364,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             app.animating = true;
                         }
                         dock::ItemRole::Running => {
-                            if should_launch_new_instance(
-                                kind,
-                                GetKeyState(VK_SHIFT.0 as i32) < 0,
-                                path.is_some(),
-                            ) {
+                            if new_instance {
                                 match open_content(path.as_deref().unwrap()) {
                                     Ok(()) => {
                                         trigger_cold_launch_feedback(hwnd, app, i, path.as_deref())
@@ -4360,11 +4393,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             // A pinned app that's running activates its window(s) instead
                             // of launching a duplicate (macOS-style). Right-click → 打开
                             // still launches a fresh instance.
-                            if should_launch_new_instance(
-                                kind,
-                                GetKeyState(VK_SHIFT.0 as i32) < 0,
-                                path.is_some(),
-                            ) {
+                            if new_instance {
                                 if let Some(path) = path {
                                     match open_content(&path) {
                                         Ok(()) => {
@@ -4454,6 +4483,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         let kind = app.dock.items[i].kind;
                         let path = app.dock.items[i].path.clone();
                         if can_middle_click_launch(role, kind, path.is_some()) {
+                            launch_anim::discard();
                             hide_running_preview(app);
                             if let Some(path) = path {
                                 match open_content(&path) {
@@ -4506,6 +4536,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_RBUTTONUP => {
+                launch_anim::discard();
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 if let Some(i) = app.dock.hit_test(x, y) {
@@ -4645,6 +4676,26 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
+            system_status::WM_SYSTEM_STATUS_CHANGED => {
+                if let Some(watcher) = &app.system_status_watcher {
+                    let next = watcher.snapshot(sysctl::battery());
+                    if app.dock.system_status != next {
+                        app.dock.system_status = next;
+                        app.animating = true;
+                        control_center::refresh_system_status(next);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_POWERBROADCAST if wparam.0 == 0x000A => {
+                let next = app.dock.system_status.with_battery(sysctl::battery());
+                if app.dock.system_status != next {
+                    app.dock.system_status = next;
+                    app.animating = true;
+                    control_center::refresh_system_status(next);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             windows_list::WM_WINDOWS_CHANGED => {
                 let foreground = Some(GetForegroundWindow().0 as isize);
                 let fg_changed = app.dock.foreground != foreground;
@@ -4708,7 +4759,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     app.animating = true;
                 }
                 if fullscreen {
-                    launch_anim::cancel_for_fullscreen();
+                    launch_anim::discard();
                     app.dock.cancel_launch_bounce();
                     control_center::hide();
                 }
@@ -4945,6 +4996,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     app.dock.cancel_launch_bounce();
                 }
                 sync_keep_awake(app);
+                control_center::refresh_do_not_disturb(app.settings.do_not_disturb);
                 let glow_changed = sync_edge_glow(app);
                 if previous_theme != app.dock.theme || previous_style != app.dock.style {
                     // Popups snapshot their owner's palette. Reopen them on the new
@@ -5451,6 +5503,11 @@ mod tests {
             settings_window::WM_HOTKEY_STATUS,
             command_palette::WM_ENTRIES_READY,
             command_palette::WM_AGENT_PALETTE_ACTION,
+            command_palette::WM_PALETTE_ICONS_READY,
+            command_palette::WM_PALETTE_SYNC_CARET,
+            control_center::WM_CC_BRIGHTNESS_READY,
+            control_center::WM_CC_MEDIA_READY,
+            system_status::WM_SYSTEM_STATUS_CHANGED,
             drawer::WM_APP_ICONS_READY,
             tray::WM_TRAY,
             agent_state::WM_AGENT_SESSIONS_READY,

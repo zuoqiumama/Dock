@@ -4,14 +4,30 @@
 
 ## 当前构建与测试基线
 
-- 2026-11-28，基于 `28d0d65` 将抽屉和控制中心接入 Genie 动画，并修复控制中心点击收回时直接消失。`build.cmd -Verify -Stage` 通过格式检查、严格 Clippy、**328/328 项 Rust 测试**和 release 构建。
-- 根目录 `FeatherDock.exe` 与暂存件 SHA-256 均为 `67B69FC74680BE909EBAFD6263EBEA692D4F7EADAA73FBC5279E3EE941BFA944`，大小 **1,452,544 bytes**。交互桌面上的旧进程正常退出，新进程 PID `12296` 的 Dock 主窗口已响应。控制中心通过隐藏 Win32 窗口验证了收起与反转，桌面观感待核对。
+- 2026-11-28，已完成两项升级并移除顶部灵动岛原型（保留主条应用连点 Genie 修复与所有既定功能）：
+  1. **Spotlight 玻璃化改版与内置计算器**（`src/calc.rs`、`src/drawer_icons.rs`、`src/command_palette.rs`）
+  2. **控制中心高频补齐与零轮询隐形系统微提示**（`Cargo.toml`、`src/brightness.rs`、`src/media.rs`、`src/system_status.rs`、`src/sysctl.rs`、`src/control_center.rs`、`src/dock.rs`、`src/render.rs`、`src/main.rs`）
+- 当前受限执行器环境下启动 Rust 工具链会因 DLL 初始化失败（`0xC0000142` / `-1073741502`）中止，且本机无可用 `python` 宿主（仅 Store 别名），按规则未反复重试 Rust 工具链；**本次改动尚未运行 `cargo fmt` / `clippy` / `cargo test` / 发布构建**，请在交互式 PowerShell / DSH 桌面会话执行 `.\build.cmd -Verify` 完成验证并更新根目录 `FeatherDock.exe`。
 - DSH 适配器沿用此前 **11/11 项 Node 测试**的验证结果。
 
 ## 当前已验证能力与实现结论
 
+### Spotlight 玻璃化改版与内置计算器（静态审查完成，待交互构建验证）
+
+- **居中 `HostBackdrop` 玻璃悬浮窗与中文 IME 保留**（`src/command_palette.rs`）：使用 `WS_EX_NOREDIRECTIONBITMAP` + `Glass` 合成圆角玻璃面板，动态随结果行数调整高度并按工作区边界居中定位；保留隐藏尺寸 `2px` 锚定光标位置的原生 `EDIT` 子控件并拦截 `WM_ERASEBKGND` / `WM_PAINT` 与 IME 组合状态（`WM_IME_STARTCOMPOSITION` / `WM_IME_ENDCOMPOSITION`），确保中文输入法候选框定位和输入行为稳定。
+- **异步图标与分类标签**（`src/command_palette.rs`、`src/drawer_icons.rs`）：结果行展示左侧应用/文件图标（复用 `drawer_icons::cached_bmp_path` 与独立助手进程提取，零 UI 线程 Shell 调用）、Agent 状态圆点徽标或计算器图标，以及右侧圆角分类标签。
+- **纯内存零 I/O 表达式计算器**（`src/calc.rs`）：支持四则运算、乘方（右结合）、取模/百分比（`200 * 15%` 与 `10 % 3`）、隐式乘法、全角中文数学符号与常见函数（`sqrt`/`abs`/`sin`/`cos`/`tan`/`ln`/`log`/`round`/`floor`/`ceil`），裸数字不触发以保留数字标题检索；结果置顶并支持回车通过 `copy_text_to_clipboard` 直接复制到剪贴板。
+
+### 控制中心高频补齐与零轮询微状态点（静态审查完成，待交互构建验证）
+
+- **按需屏幕亮度滑块**（`src/brightness.rs`、`src/control_center.rs`）：仅在控制中心打开期间探测 `\\.\LCD` 与 `dxva2.dll` DDC/CI 接口，通过 `Condvar` 合并拖动更新并异步写入，无支持显示器时自动隐藏，关闭即释放线程与句柄。
+- **事件驱动 SMTC 媒体播放卡片**（`src/media.rs`、`src/control_center.rs`）：仅在控制中心打开期间于独立 WinRT MTA 线程订阅 `CurrentSessionChanged`、`MediaPropertiesChanged` 与 `PlaybackInfoChanged`，通过 WIC 解码圆角封面并提供上一曲/播放暂停/下一曲控制，无播放会话时自动收起。
+- **系统浅/深色一键切换与一键「勿扰」**（`src/sysctl.rs`、`src/control_center.rs`、`src/main.rs`）：支持同步更新 `AppsUseLightTheme` / `SystemUsesLightTheme` 并异步广播 `ImmersiveColorSet`；主面板「勿扰」按钮与 `settings.do_not_disturb` 双向同步并即时刷新边缘微光。
+- **零轮询隐形系统微提示**（`src/system_status.rs`、`src/dock.rs`、`src/render.rs`、`src/main.rs`）：使用 `RegNotifyChangeKeyValue` 监听 ConsentStore 麦克风/摄像头占用、动态加载 `iphlpapi.dll` 订阅 `NotifyIpInterfaceChange` 并通过核内路由查询判断断网、结合 `WM_POWERBROADCAST` 检测未充电低电量（`<= 20%`）；仅在异常/占用触发时于 `Control` 按钮右上角绘制带底色光晕的微状态点，并在控制中心顶部展示可点击直达对应页面/隐私设置的横幅。
+
 ### 第一档：macOS 质感、废纸篓槽位与对齐 macOS 的应用动画
 
+- **应用连点**：旧路径在还原尚未提交时再次读取到已最小化的 HWND，可能重播还原，切换到其他窗口也可能迟到激活前一窗口。现在单窗从最近提交的画面反向播放，复用原快照与图标位置，剩余时长按距离缩短。多窗口组重复激活同一还原目标时沿用当前动画。连点图标保留弹跳进度和原槽位命中。新增三项回归覆盖两帧之间多次点击、跨窗口取消、还原交接后分派，以及弹起时点击原位置。实际桌面连点观感待验证。
 - **`macOS` 真玻璃与深浅双色**（`src/theme.rs`、`src/settings.rs`、`src/render.rs`）：新增 `ThemePreset::MacosDark`（`macos-dark`），为 `ThemePreset::Macos` 与 `ThemePreset::MacosDark` 在 `Pill` 形态启用 Windows 11 `HostBackdrop` 真背景模糊与内外双发丝玻璃描边；`follow_system = true` 时在 macOS 预设下自动随系统切换浅/深色玻璃，`glass` 默认暖瓷玻璃与其余预设保持兼容。
 - **可选 Squircle 统一图标底板**（`src/settings.rs`、`src/preferences.rs`、`src/render.rs`）：新增 `uniform_icon_tiles` 设置（默认 `false`），开启后为应用/快捷方式/文件位图提供统一圆角方砖底衬与柔和投影。
 - **右侧原生废纸篓槽位**（`src/trash.rs`、`src/apps.rs`、`src/dock.rs`、`src/render.rs`、`src/main.rs`）：新增 `ItemRole::Trash` 与 `trash_enabled`（默认 `true`），使用 `SHQueryRecycleBinW` + `SHChangeNotifyRegister` 零轮询监听空/满状态并在矢量图标上区分空篓/满篓；支持左键打开废纸篓、右键「打开 / 清空废纸篓」以及拖放文件移入回收站（`FO_DELETE | FOF_ALLOWUNDO`）。

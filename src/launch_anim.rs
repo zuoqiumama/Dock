@@ -105,23 +105,72 @@ enum TransitionKind {
     RestoreFromDock,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy)]
+struct GenieMotion {
+    kind: TransitionKind,
+    started_at: Instant,
+    from: f32,
+    presented: f32,
+}
+
+impl GenieMotion {
+    fn new(kind: TransitionKind, from: f32, now: Instant) -> Self {
+        Self {
+            kind,
+            started_at: now,
+            from,
+            presented: from,
+        }
+    }
+
+    fn sample(&self, now: Instant) -> (f32, bool) {
+        let (to, distance) = match self.kind {
+            TransitionKind::MinimizeToDock => (1.0, 1.0 - self.from),
+            TransitionKind::RestoreFromDock => (0.0, self.from),
+        };
+        let elapsed = (now - self.started_at).as_secs_f32();
+        let duration = GENIE_DURATION.as_secs_f32() * distance;
+        if elapsed >= duration {
+            return (to, true);
+        }
+        let t = elapsed / duration;
+        let progress = match self.kind {
+            TransitionKind::MinimizeToDock => self.from + distance * ease_in_out_sine(t),
+            TransitionKind::RestoreFromDock => self.from * restore_progress(t),
+        };
+        (progress, false)
+    }
+
+    fn click(&mut self, toggle: bool, now: Instant) {
+        let kind = match (self.kind, toggle) {
+            (TransitionKind::RestoreFromDock, true) => TransitionKind::MinimizeToDock,
+            (TransitionKind::MinimizeToDock, _) => TransitionKind::RestoreFromDock,
+            (TransitionKind::RestoreFromDock, false) => return,
+        };
+        *self = Self::new(kind, self.presented, now);
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Phase {
-    Animating,
-    Settling,
+    Animating(GenieMotion),
+    Settling(Instant),
 }
 
 struct ActiveTransition {
     owner: HWND,
-    kind: TransitionKind,
     phase: Phase,
     target_raw: isize,
     window_rect: ScreenRect,
     icon_rect: ScreenRect,
     bitmap: ID2D1Bitmap1,
-    started_at: Instant,
-    duration: Duration,
-    pending_activate: Option<isize>,
+}
+
+impl ActiveTransition {
+    fn pending_restore(&self) -> Option<isize> {
+        matches!(self.phase, Phase::Animating(m) if m.kind == TransitionKind::RestoreFromDock)
+            .then_some(self.target_raw)
+    }
 }
 
 struct WindowSnapshot {
@@ -175,13 +224,6 @@ pub fn ease_in_out_cubic(t: f32) -> f32 {
     } else {
         let f = -2.0 * u + 2.0;
         1.0 - (f * f * f) * 0.5
-    }
-}
-
-fn genie_progress(kind: TransitionKind, raw_t: f32) -> f32 {
-    match kind {
-        TransitionKind::MinimizeToDock => ease_in_out_sine(raw_t),
-        TransitionKind::RestoreFromDock => restore_progress(raw_t),
     }
 }
 
@@ -1221,7 +1263,6 @@ pub unsafe fn start_minimize_to_dock(
         return false;
     };
 
-    cancel_and_flush();
     if !ensure_surface(owner, monitor_rect) {
         return false;
     }
@@ -1265,15 +1306,15 @@ pub unsafe fn start_minimize_to_dock(
         let mut mgr = cell.borrow_mut();
         mgr.active = Some(ActiveTransition {
             owner,
-            kind: TransitionKind::MinimizeToDock,
-            phase: Phase::Animating,
+            phase: Phase::Animating(GenieMotion::new(
+                TransitionKind::MinimizeToDock,
+                0.0,
+                Instant::now(),
+            )),
             target_raw,
             window_rect: src_rect,
             icon_rect,
             bitmap,
-            started_at: Instant::now(),
-            duration: GENIE_DURATION,
-            pending_activate: None,
         });
     });
     ACTIVE.store(true, Ordering::Relaxed);
@@ -1305,7 +1346,6 @@ pub unsafe fn start_restore_from_dock(
         return false;
     };
 
-    cancel_and_flush();
     if !ensure_surface(owner, monitor_rect) {
         return false;
     }
@@ -1368,15 +1408,15 @@ pub unsafe fn start_restore_from_dock(
         reveal_overlay_below_dock(surface.hwnd, owner, surface.monitor_rect);
         mgr.active = Some(ActiveTransition {
             owner,
-            kind: TransitionKind::RestoreFromDock,
-            phase: Phase::Animating,
+            phase: Phase::Animating(GenieMotion::new(
+                TransitionKind::RestoreFromDock,
+                1.0,
+                Instant::now(),
+            )),
             target_raw,
             window_rect: dest,
             icon_rect,
             bitmap,
-            started_at: Instant::now(),
-            duration: GENIE_DURATION,
-            pending_activate: Some(target_raw),
         });
         true
     });
@@ -1384,6 +1424,27 @@ pub unsafe fn start_restore_from_dock(
         ACTIVE.store(true, Ordering::Relaxed);
     }
     ok
+}
+
+/// A single-window click toggles its intended destination. A grouped app click only
+/// activates. Keep the same pixels and anchor until the native restore has happened.
+pub unsafe fn handle_window_click(target_raw: isize, toggle: bool, iconic: bool) -> bool {
+    if !is_active() {
+        return false;
+    }
+    MANAGER.with(|cell| {
+        let mut mgr = cell.borrow_mut();
+        if let Some(active) = mgr.active.as_mut() {
+            if active.target_raw == target_raw && iconic {
+                if let Phase::Animating(motion) = &mut active.phase {
+                    motion.click(toggle, Instant::now());
+                    return true;
+                }
+            }
+        }
+        clear_and_hide_locked(&mut mgr);
+        false
+    })
 }
 
 /// Advance the active Genie transition by one VSync frame. Returns `true` while still active.
@@ -1395,6 +1456,7 @@ pub unsafe fn animate_frame() -> bool {
     enum StepOutcome {
         Done,
         Continue,
+        Activate(isize),
         CommitRestore {
             target_raw: isize,
             overlay: HWND,
@@ -1404,149 +1466,100 @@ pub unsafe fn animate_frame() -> bool {
 
     let outcome = MANAGER.with(|cell| {
         let mut mgr = cell.borrow_mut();
-        let (elapsed, dur, phase, kind) = {
-            let Some(active) = mgr.active.as_ref() else {
-                ACTIVE.store(false, Ordering::Relaxed);
-                return StepOutcome::Done;
-            };
-            (
-                active.started_at.elapsed().as_secs_f32(),
-                active.duration.as_secs_f32().max(0.001),
-                active.phase,
-                active.kind,
-            )
+        let LaunchAnimManager {
+            surface,
+            active,
+            snapshots,
+        } = &mut *mgr;
+        let (Some(active), Some(surface)) = (active.as_mut(), surface.as_ref()) else {
+            clear_and_hide_locked(&mut mgr);
+            return StepOutcome::Done;
         };
-        let raw_t = (elapsed / dur).clamp(0.0, 1.0);
+        let now = Instant::now();
+        let (progress, opacity, commit_restore) = match active.phase {
+            Phase::Animating(motion) => {
+                let (progress, finished) = motion.sample(now);
+                if finished && motion.kind == TransitionKind::MinimizeToDock {
+                    clear_and_hide_locked(&mut mgr);
+                    return StepOutcome::Done;
+                }
+                (progress, genie_opacity(progress), finished)
+            }
+            Phase::Settling(started_at) => {
+                let elapsed = now - started_at;
+                if elapsed >= SETTLE_DURATION {
+                    clear_and_hide_locked(&mut mgr);
+                    return StepOutcome::Done;
+                }
+                (
+                    0.0,
+                    settle_opacity(elapsed.as_secs_f32() / SETTLE_DURATION.as_secs_f32()),
+                    false,
+                )
+            }
+        };
 
-        match phase {
-            Phase::Animating => {
-                if raw_t >= 1.0 {
-                    match kind {
-                        TransitionKind::MinimizeToDock => {
-                            clear_and_hide_locked(&mut mgr);
-                            StepOutcome::Done
-                        }
-                        TransitionKind::RestoreFromDock => {
-                            let commit = {
-                                let LaunchAnimManager {
-                                    surface,
-                                    active,
-                                    snapshots,
-                                } = &mut *mgr;
-                                match (surface.as_ref(), active.as_mut()) {
-                                    (Some(surface), Some(active))
-                                        if render_genie_frame(
-                                            surface,
-                                            &active.bitmap,
-                                            active.window_rect,
-                                            active.icon_rect,
-                                            0.0,
-                                            1.0,
-                                        ) =>
-                                    {
-                                        let _ = DwmFlush();
-                                        let target_raw = active
-                                            .pending_activate
-                                            .take()
-                                            .unwrap_or(active.target_raw);
-                                        let overlay = surface.hwnd;
-                                        let owner = active.owner;
-                                        active.phase = Phase::Settling;
-                                        active.started_at = Instant::now();
-                                        active.duration = SETTLE_DURATION;
-                                        snapshots.retain(|s| s.hwnd != target_raw);
-                                        Some(StepOutcome::CommitRestore {
-                                            target_raw,
-                                            overlay,
-                                            owner,
-                                        })
-                                    }
-                                    _ => None,
-                                }
-                            };
-                            if let Some(step) = commit {
-                                step
-                            } else {
-                                clear_and_hide_locked(&mut mgr);
-                                StepOutcome::Done
-                            }
-                        }
-                    }
-                } else {
-                    let progress = genie_progress(kind, raw_t);
-                    let opacity = genie_opacity(progress);
-                    let presented = match (&mgr.surface, &mgr.active) {
-                        (Some(surface), Some(active)) => render_genie_frame(
-                            surface,
-                            &active.bitmap,
-                            active.window_rect,
-                            active.icon_rect,
-                            progress,
-                            opacity,
-                        ),
-                        _ => false,
-                    };
-                    if !presented {
-                        clear_and_hide_locked(&mut mgr);
-                        return StepOutcome::Done;
-                    }
-                    StepOutcome::Continue
-                }
-            }
-            Phase::Settling => {
-                if raw_t >= 1.0 {
-                    clear_and_hide_locked(&mut mgr);
-                    return StepOutcome::Done;
-                }
-                let opacity = settle_opacity(raw_t);
-                let presented = match (&mgr.surface, &mgr.active) {
-                    (Some(surface), Some(active)) => render_genie_frame(
-                        surface,
-                        &active.bitmap,
-                        active.window_rect,
-                        active.icon_rect,
-                        0.0,
-                        opacity,
-                    ),
-                    _ => false,
-                };
-                if !presented {
-                    clear_and_hide_locked(&mut mgr);
-                    return StepOutcome::Done;
-                }
-                StepOutcome::Continue
-            }
+        if !render_genie_frame(
+            surface,
+            &active.bitmap,
+            active.window_rect,
+            active.icon_rect,
+            progress,
+            opacity,
+        ) {
+            let pending = active.pending_restore();
+            clear_and_hide_locked(&mut mgr);
+            return pending.map_or(StepOutcome::Done, StepOutcome::Activate);
         }
+        if commit_restore {
+            let _ = DwmFlush();
+            active.phase = Phase::Settling(Instant::now());
+            snapshots.retain(|s| s.hwnd != active.target_raw);
+            return StepOutcome::CommitRestore {
+                target_raw: active.target_raw,
+                overlay: surface.hwnd,
+                owner: active.owner,
+            };
+        }
+        if let Phase::Animating(motion) = &mut active.phase {
+            motion.presented = progress;
+        }
+        StepOutcome::Continue
     });
 
     match outcome {
         StepOutcome::Done => false,
         StepOutcome::Continue => true,
+        StepOutcome::Activate(raw) => {
+            windows_list::activate_from_dock(raw);
+            false
+        }
         StepOutcome::CommitRestore {
             target_raw,
             overlay,
             owner,
         } => {
             let target = HWND(target_raw as *mut c_void);
-            {
-                let _guard = SuppressNativeWindowAnimation::enter(target);
-                windows_list::restore_behind_overlay(target_raw, overlay);
-                reassert_overlay_below_dock(overlay, owner);
-                let _ = DwmFlush();
-            }
+            let _guard = SuppressNativeWindowAnimation::enter(target);
+            windows_list::restore_behind_overlay(target_raw, overlay);
+            reassert_overlay_below_dock(overlay, owner);
+            let _ = DwmFlush();
             true
         }
     }
 }
 
-/// Cancel any active transition immediately and commit its pending activation.
+/// Finish the requested native action immediately when animations are disabled.
 pub unsafe fn cancel_and_flush() {
+    if !is_active() {
+        return;
+    }
     let pending = MANAGER.with(|cell| {
         let mut mgr = cell.borrow_mut();
         let pending = mgr
             .active
-            .as_mut()
-            .and_then(|active| active.pending_activate.take());
+            .as_ref()
+            .and_then(ActiveTransition::pending_restore);
         if let Some(target_raw) = pending {
             mgr.snapshots.retain(|s| s.hwnd != target_raw);
         }
@@ -1558,9 +1571,8 @@ pub unsafe fn cancel_and_flush() {
     }
 }
 
-/// A newly foreground fullscreen app owns focus. Drop a pending restore while
-/// its target is still minimized, instead of activating it over the fullscreen app.
-pub unsafe fn cancel_for_fullscreen() {
+/// A superseding click or fullscreen app owns focus. Leave an uncommitted target minimized.
+pub unsafe fn discard() {
     if is_active() {
         MANAGER.with(|cell| clear_and_hide_locked(&mut cell.borrow_mut()));
     }
@@ -1573,8 +1585,8 @@ pub unsafe fn shutdown() {
         let mut mgr = cell.borrow_mut();
         let pending = mgr
             .active
-            .as_mut()
-            .and_then(|active| active.pending_activate.take());
+            .as_ref()
+            .and_then(ActiveTransition::pending_restore);
         mgr.active = None;
         // Drop cached `ID2D1Bitmap1` handles before tearing down the shared D2D device.
         mgr.snapshots.clear();
@@ -1622,6 +1634,111 @@ mod tests {
             right: 940,
             bottom: 1040,
         }
+    }
+
+    #[test]
+    fn rapid_toggles_reverse_from_the_last_presented_frame() {
+        use TransitionKind::*;
+        let start = Instant::now();
+        for (initial, from) in [(MinimizeToDock, 0.0), (RestoreFromDock, 1.0)] {
+            let mut motion = GenieMotion::new(initial, from, start);
+            let mut now = start;
+            for delay in [128, 12, 24, 9, 16] {
+                let frame_at = now + Duration::from_millis(delay);
+                let (presented, finished) = motion.sample(frame_at);
+                assert!(!finished);
+                motion.presented = presented;
+                let old_kind = motion.kind;
+                now = frame_at + Duration::from_millis(9);
+                motion.click(true, now);
+                assert_ne!(motion.kind, old_kind);
+                assert_eq!(motion.sample(now), (presented, false));
+                let next = motion.sample(now + Duration::from_millis(1)).0;
+                assert_eq!(next > presented, motion.kind == MinimizeToDock);
+            }
+            let endpoint = if initial == MinimizeToDock { 0.0 } else { 1.0 };
+            assert_eq!(motion.sample(now + GENIE_DURATION), (endpoint, true));
+        }
+        // Multiple input messages can be dispatched before the next frame.
+        let mut motion = GenieMotion::new(RestoreFromDock, 1.0, start);
+        motion.click(true, start);
+        assert_eq!(motion.sample(start), (1.0, true));
+        motion.click(true, start);
+        assert_eq!(motion.sample(start), (1.0, false));
+    }
+
+    #[test]
+    fn superseding_click_drops_the_old_restore_and_group_activation_keeps_its_clock() -> Result<()>
+    {
+        use windows::Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_WARP, Dxgi::IDXGIDevice};
+        unsafe {
+            let dxgi: IDXGIDevice = crate::glass::create_device(D3D_DRIVER_TYPE_WARP)?.cast()?;
+            let dc = D2D1CreateDevice(&dxgi, None)?
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let bitmap = dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: 1,
+                    height: 1,
+                },
+                None,
+                0,
+                &D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    ..Default::default()
+                },
+            )?;
+            let start = Instant::now();
+            let seed = |phase| {
+                MANAGER.with(|cell| {
+                    cell.borrow_mut().active = Some(ActiveTransition {
+                        owner: HWND::default(),
+                        phase,
+                        target_raw: 42,
+                        window_rect: sample_window(),
+                        icon_rect: sample_icon(),
+                        bitmap: bitmap.clone(),
+                    })
+                });
+                ACTIVE.store(true, Ordering::Relaxed);
+            };
+            let pending = || {
+                MANAGER.with(|cell| {
+                    cell.borrow()
+                        .active
+                        .as_ref()
+                        .and_then(ActiveTransition::pending_restore)
+                })
+            };
+            seed(Phase::Animating(GenieMotion::new(
+                TransitionKind::RestoreFromDock,
+                1.0,
+                start,
+            )));
+            assert!(handle_window_click(42, false, true));
+            MANAGER.with(|cell| {
+                let mgr = cell.borrow();
+                let Phase::Animating(motion) = mgr.active.as_ref().unwrap().phase else {
+                    panic!()
+                };
+                assert_eq!(motion.started_at, start);
+            });
+            assert!(handle_window_click(42, true, true));
+            assert_eq!(pending(), None);
+            assert!(handle_window_click(42, false, true));
+            assert_eq!(pending(), Some(42));
+            assert!(!handle_window_click(43, true, false));
+            assert_eq!(pending(), None);
+            assert!(!animate_frame());
+
+            seed(Phase::Settling(start));
+            assert_eq!(pending(), None);
+            assert!(!handle_window_click(42, true, false));
+            assert!(!animate_frame());
+        }
+        Ok(())
     }
 
     #[test]

@@ -18,6 +18,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -29,34 +30,41 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::brightness::{BrightnessControl, BrightnessState};
 use crate::glass::Glass;
 use crate::launch_anim::panel::{transition_from, CLOSE_ANIM_SECS};
 use crate::launch_anim::{PanelGenie, GENIE_DURATION};
+use crate::media::{MediaCommand, MediaController, MediaSnapshot};
 use crate::sysctl::{self, AudioControl};
+use crate::system_status::{StatusDotKind, SystemStatus};
 use crate::theme::SurfaceTheme;
+
+pub(crate) const WM_CC_BRIGHTNESS_READY: u32 = WM_APP + 0x62;
+pub(crate) const WM_CC_MEDIA_READY: u32 = WM_APP + 0x63;
 
 // --- layout, in logical px @96dpi (multiplied by dpi for device px) ---
 const PANEL_W: f32 = 360.0;
-const PANEL_H: f32 = 324.0;
-const MAX_PANEL_H: f32 = 480.0;
+const PANEL_H: f32 = 361.0;
+const MAX_PANEL_H: f32 = 540.0;
 const PANEL_BATTERY_H: f32 = 204.0;
 const WORK_MARGIN: f32 = 8.0;
 const PAD: f32 = 16.0;
-const VOL_TOP: f32 = 46.0;
+const HEADER_TOP: f32 = 12.0;
+const HEADER_H: f32 = 34.0;
+const ALERT_H: f32 = 30.0;
+const ALERT_GAP: f32 = 6.0;
 const VOL_H: f32 = 32.0;
+const BRIGHTNESS_GAP: f32 = 4.0;
 const GLYPH_W: f32 = 30.0;
-const AUDIO_BUTTON_TOP: f32 = 86.0;
-const AUDIO_BUTTON_H: f32 = 47.0;
-const BTN_TOP: f32 = 141.0;
-const BTN_H: f32 = 68.0;
+const AUDIO_BUTTON_H: f32 = 46.0;
+const BTN_H: f32 = 66.0;
 const BTN_GAP: f32 = 7.0;
-const AWAKE_BUTTON_TOP: f32 = 217.0;
-const AWAKE_BUTTON_H: f32 = 47.0;
+const TOGGLE_H: f32 = 44.0;
+const AWAKE_BUTTON_H: f32 = 46.0;
+const MEDIA_CARD_H: f32 = 58.0;
 const STATUS_H: f32 = 24.0;
 const STATUS_VALUE_FONT_SIZE: f32 = 11.5;
 const CLOCK_TEXT_INSET: f32 = 8.0;
-const HEADER_TOP: f32 = 12.0;
-const HEADER_H: f32 = 34.0;
 const SECTION_H: f32 = 22.0;
 const ROW_H: f32 = 44.0;
 const ROW_GAP: f32 = 2.0;
@@ -104,15 +112,28 @@ pub struct KeepAwakeStatus {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DragTarget {
+    Volume,
+    Brightness,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PanelAction {
     None,
+    OpenSystemAlert,
     ToggleMute,
     StartVolumeDrag,
+    StartBrightnessDrag,
     ShowAudioPanel,
     ShowNetworkPanel,
     ShowBluetoothPanel,
     ShowInputPanel,
+    ToggleSystemTheme,
+    ToggleDoNotDisturb,
     CycleKeepAwake,
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
     ShowBatteryPanel,
     RefreshWifi,
     RefreshBluetooth,
@@ -176,6 +197,15 @@ struct Panel {
     // render() draws from this snapshot and never queries the system itself.
     vol_level: f32,
     vol_muted: bool,
+    brightness: Option<BrightnessControl>,
+    brightness_state: BrightnessState,
+    media: Option<MediaController>,
+    media_state: MediaSnapshot,
+    media_bitmap: Option<ID2D1Bitmap1>,
+    media_bitmap_rev: u64,
+    system_light: bool,
+    do_not_disturb: bool,
+    system_status: SystemStatus,
     keep_awake: KeepAwakeStatus,
     battery: sysctl::Battery,
     clock: (String, String),
@@ -184,7 +214,7 @@ struct Panel {
     height: f32,
     anchor_bottom: i32,
     hovered: PanelAction,
-    dragging: bool,
+    drag_target: Option<DragTarget>,
     reduced_motion: bool,
     genie: PanelGenie,
     animate_visibility: bool,
@@ -198,13 +228,24 @@ struct Panel {
 }
 
 struct Layout {
+    alert_banner: Option<D2D_RECT_F>,
     vol_glyph: D2D_RECT_F,
     vol_row: D2D_RECT_F,
     vol_bar: D2D_RECT_F,
     vol_value: D2D_RECT_F,
+    bright_glyph: Option<D2D_RECT_F>,
+    bright_row: Option<D2D_RECT_F>,
+    bright_bar: Option<D2D_RECT_F>,
+    bright_value: Option<D2D_RECT_F>,
     audio_button: D2D_RECT_F,
     buttons: [D2D_RECT_F; 3],
+    theme_button: D2D_RECT_F,
+    dnd_button: D2D_RECT_F,
     awake_button: D2D_RECT_F,
+    media_card: Option<D2D_RECT_F>,
+    media_prev: Option<D2D_RECT_F>,
+    media_play: Option<D2D_RECT_F>,
+    media_next: Option<D2D_RECT_F>,
     status: D2D_RECT_F,
     battery_status: D2D_RECT_F,
     clock_status: D2D_RECT_F,
@@ -311,40 +352,115 @@ fn panel_size_for_view(
     (PANEL_W * dpi, h * dpi)
 }
 
+fn main_panel_height(has_alert: bool, has_brightness: bool, has_media: bool) -> f32 {
+    PANEL_H
+        + if has_alert { ALERT_H + ALERT_GAP } else { 0.0 }
+        + if has_brightness {
+            VOL_H + BRIGHTNESS_GAP
+        } else {
+            0.0
+        }
+        + if has_media { MEDIA_CARD_H + BTN_GAP } else { 0.0 }
+}
+
+fn slider_parts(
+    cl: f32,
+    cr: f32,
+    top: f32,
+    dpi: f32,
+) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
+    let s = |v: f32| v * dpi;
+    let h = s(VOL_H);
+    let value = rect(cr - s(39.0), top, cr, top + h);
+    let glyph = rect(cl, top, cl + s(GLYPH_W), top + h);
+    let row = rect(glyph.right, top, value.left, top + h);
+    let mid = top + h * 0.5;
+    let bh = s(2.5);
+    let bar = rect(row.left + s(8.0), mid - bh, row.right - s(5.0), mid + bh);
+    (glyph, row, bar, value)
+}
+
 fn layout(width: f32, height: f32, dpi: f32) -> Layout {
+    main_layout_for(width, height, dpi, false, false, false)
+}
+
+fn main_layout_for_panel(panel: &Panel) -> Layout {
+    main_layout_for(
+        panel.width,
+        panel.height,
+        panel.dpi,
+        panel.system_status.is_active(),
+        panel.brightness_state.available,
+        panel.media_state.active,
+    )
+}
+
+fn main_layout_for(
+    width: f32,
+    height: f32,
+    dpi: f32,
+    has_alert: bool,
+    has_brightness: bool,
+    has_media: bool,
+) -> Layout {
     let s = |v: f32| v * dpi;
     let cl = s(PAD);
     let cr = width - s(PAD);
-    let vol_value = rect(cr - s(39.0), s(VOL_TOP), cr, s(VOL_TOP + VOL_H));
-    let vol_glyph = rect(cl, s(VOL_TOP), cl + s(GLYPH_W), s(VOL_TOP) + s(VOL_H));
-    let vol_row = rect(
-        vol_glyph.right,
-        vol_glyph.top,
-        vol_value.left,
-        vol_value.bottom,
-    );
-    let bar_left = vol_row.left + s(8.0);
-    let mid = s(VOL_TOP) + s(VOL_H) / 2.0;
-    let bh = s(2.5);
-    let vol_bar = rect(bar_left, mid - bh, vol_row.right - s(5.0), mid + bh);
-    let audio_button = rect(
-        cl,
-        s(AUDIO_BUTTON_TOP),
-        cr,
-        s(AUDIO_BUTTON_TOP) + s(AUDIO_BUTTON_H),
-    );
+    let mut y = s(HEADER_TOP + HEADER_H);
+
+    let alert_banner = if has_alert {
+        let rc = rect(cl, y, cr, y + s(ALERT_H));
+        y = rc.bottom + s(ALERT_GAP);
+        Some(rc)
+    } else {
+        None
+    };
+
+    let (vol_glyph, vol_row, vol_bar, vol_value) = slider_parts(cl, cr, y, dpi);
+    y = vol_row.bottom;
+
+    let (bright_glyph, bright_row, bright_bar, bright_value) = if has_brightness {
+        let top = y + s(BRIGHTNESS_GAP);
+        let (g, r, b, v) = slider_parts(cl, cr, top, dpi);
+        y = r.bottom;
+        (Some(g), Some(r), Some(b), Some(v))
+    } else {
+        (None, None, None, None)
+    };
+
+    y += s(8.0);
+    let audio_button = rect(cl, y, cr, y + s(AUDIO_BUTTON_H));
+    y = audio_button.bottom + s(BTN_GAP);
+
     let count = quick_button_count();
     let bw = (cr - cl - count.saturating_sub(1) as f32 * s(BTN_GAP)) / count as f32;
     let buttons = [0usize, 1, 2].map(|i| {
         let left = cl + i as f32 * (bw + s(BTN_GAP));
-        rect(left, s(BTN_TOP), left + bw, s(BTN_TOP) + s(BTN_H))
+        rect(left, y, left + bw, y + s(BTN_H))
     });
-    let awake_button = rect(
-        cl,
-        s(AWAKE_BUTTON_TOP),
-        cr,
-        s(AWAKE_BUTTON_TOP) + s(AWAKE_BUTTON_H),
-    );
+    y = buttons[0].bottom + s(BTN_GAP);
+    let half_w = (cr - cl - s(BTN_GAP)) * 0.5;
+    let theme_button = rect(cl, y, cl + half_w, y + s(TOGGLE_H));
+    let dnd_button = rect(theme_button.right + s(BTN_GAP), y, cr, y + s(TOGGLE_H));
+    y = dnd_button.bottom + s(BTN_GAP);
+
+    let awake_button = rect(cl, y, cr, y + s(AWAKE_BUTTON_H));
+    y = awake_button.bottom;
+
+    let (media_card, media_prev, media_play, media_next) = if has_media {
+        let top = y + s(BTN_GAP);
+        let card = rect(cl, top, cr, top + s(MEDIA_CARD_H));
+        let btn_sz = s(28.0);
+        let btn_y = (card.top + card.bottom - btn_sz) * 0.5;
+        let next_r = card.right - s(8.0);
+        let next = rect(next_r - btn_sz, btn_y, next_r, btn_y + btn_sz);
+        let play = rect(next.left - s(2.0) - btn_sz, btn_y, next.left - s(2.0), btn_y + btn_sz);
+        let prev = rect(play.left - s(2.0) - btn_sz, btn_y, play.left - s(2.0), btn_y + btn_sz);
+        (Some(card), Some(prev), Some(play), Some(next))
+    } else {
+        (None, None, None, None)
+    };
+
     let stop = height - s(PAD) - s(STATUS_H);
     let status = rect(cl, stop, cr, stop + s(STATUS_H));
     let clock_w = s(112.0).min(status.right - status.left);
@@ -371,13 +487,24 @@ fn layout(width: f32, height: f32, dpi: f32) -> Layout {
     let battery_saver = rect(cl, s(100.0), cr, s(100.0 + ROW_H));
     let power_settings = rect(cl, s(144.0), cr, s(144.0 + ROW_H));
     Layout {
+        alert_banner,
         vol_glyph,
         vol_row,
         vol_bar,
         vol_value,
+        bright_glyph,
+        bright_row,
+        bright_bar,
+        bright_value,
         audio_button,
         buttons,
+        theme_button,
+        dnd_button,
         awake_button,
+        media_card,
+        media_prev,
+        media_play,
+        media_next,
         status,
         battery_status,
         clock_status,
@@ -650,11 +777,17 @@ fn input_panel_height(methods: &sysctl::InputMethods) -> f32 {
 }
 
 fn main_action_at(lay: &Layout, x: f32, y: f32) -> PanelAction {
+    if lay.alert_banner.is_some_and(|rc| in_rect(&rc, x, y)) {
+        return PanelAction::OpenSystemAlert;
+    }
     if in_rect(&lay.vol_glyph, x, y) {
         return PanelAction::ToggleMute;
     }
     if in_rect(&lay.vol_row, x, y) {
         return PanelAction::StartVolumeDrag;
+    }
+    if lay.bright_row.is_some_and(|rc| in_rect(&rc, x, y)) {
+        return PanelAction::StartBrightnessDrag;
     }
     if in_rect(&lay.audio_button, x, y) {
         return PanelAction::ShowAudioPanel;
@@ -668,8 +801,23 @@ fn main_action_at(lay: &Layout, x: f32, y: f32) -> PanelAction {
             };
         }
     }
+    if in_rect(&lay.theme_button, x, y) {
+        return PanelAction::ToggleSystemTheme;
+    }
+    if in_rect(&lay.dnd_button, x, y) {
+        return PanelAction::ToggleDoNotDisturb;
+    }
     if in_rect(&lay.awake_button, x, y) {
         return PanelAction::CycleKeepAwake;
+    }
+    if lay.media_prev.is_some_and(|rc| in_rect(&rc, x, y)) {
+        return PanelAction::MediaPrev;
+    }
+    if lay.media_play.is_some_and(|rc| in_rect(&rc, x, y)) {
+        return PanelAction::MediaPlayPause;
+    }
+    if lay.media_next.is_some_and(|rc| in_rect(&rc, x, y)) {
+        return PanelAction::MediaNext;
     }
     if in_rect(&lay.battery_status, x, y) {
         return PanelAction::ShowBatteryPanel;
@@ -1199,29 +1347,24 @@ fn keep_awake_copy(status: KeepAwakeStatus) -> (&'static str, String) {
     }
 }
 
-unsafe fn draw_volume(panel: &Panel, lay: &Layout, a: f32) {
+unsafe fn draw_slider(
+    panel: &Panel,
+    rects: (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F),
+    icon: &str,
+    level: f32,
+    glyph_hot: bool,
+    a: f32,
+) {
+    let (glyph_rc, bar, val_rc) = rects;
     let dpi = panel.dpi;
     let dc = panel.glass.dc();
-    let shown = if panel.vol_muted {
-        0.0
-    } else {
-        panel.vol_level.clamp(0.0, 1.0)
-    };
+    let shown = level.clamp(0.0, 1.0);
     let accent = material_color(panel.material.accent_rgb, a);
     let muted = material_color(panel.material.muted_rgb, a);
-    if panel.hovered == PanelAction::ToggleMute {
-        panel.highlight(lay.vol_glyph, a);
+    if glyph_hot {
+        panel.highlight(glyph_rc, a);
     }
-    panel.icon(
-        if panel.vol_muted || shown == 0.0 {
-            "\u{E74F}"
-        } else {
-            SPEAKER_ICON
-        },
-        lay.vol_glyph,
-        accent,
-    );
-    let bar = lay.vol_bar;
+    panel.icon(icon, glyph_rc, accent);
     let radius = (bar.bottom - bar.top) / 2.0;
     let x = bar.left + shown * (bar.right - bar.left);
     fill_round(
@@ -1255,9 +1398,18 @@ unsafe fn draw_volume(panel: &Panel, lay: &Layout, a: f32) {
     panel.text(
         &format!("{}%", (shown * 100.0).round() as u8),
         &panel.status_right,
-        lay.vol_value,
+        val_rc,
         muted,
     );
+}
+
+fn alert_dot_rgb(kind: StatusDotKind) -> (f32, f32, f32) {
+    match kind {
+        StatusDotKind::Camera => (0.19, 0.82, 0.35),
+        StatusDotKind::Microphone => (1.0, 0.62, 0.04),
+        StatusDotKind::LowBattery => (1.0, 0.27, 0.23),
+        StatusDotKind::NetworkOffline => (0.96, 0.62, 0.04),
+    }
 }
 
 unsafe fn draw_main(panel: &Panel, lay: &Layout, a: f32) {
@@ -1266,7 +1418,76 @@ unsafe fn draw_main(panel: &Panel, lay: &Layout, a: f32) {
     let accent = material_color(panel.material.accent_rgb, a);
     let ink = material_color(panel.material.text_rgb, a);
     draw_header(panel, lay, "控制中心", a);
-    draw_volume(panel, lay, a);
+
+    if let (Some(rc), Some(kind), Some(text)) = (
+        lay.alert_banner,
+        panel.system_status.dot_kind(),
+        panel.system_status.summary_text(),
+    ) {
+        let dot_rgb = alert_dot_rgb(kind);
+        fill_round(
+            panel.glass.dc(),
+            &panel.brush,
+            rc,
+            s(9.0),
+            rgba(dot_rgb.0, dot_rgb.1, dot_rgb.2, 0.14 * a),
+        );
+        if panel.hovered == PanelAction::OpenSystemAlert {
+            panel.highlight(rc, a * 0.7);
+        }
+        panel.brush.SetColor(&rgba(dot_rgb.0, dot_rgb.1, dot_rgb.2, a));
+        panel.glass.dc().FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: rc.left + s(14.0),
+                    y: (rc.top + rc.bottom) * 0.5,
+                },
+                radiusX: s(4.0),
+                radiusY: s(4.0),
+            },
+            &panel.brush,
+        );
+        panel.text(
+            &text,
+            &panel.small,
+            rect(rc.left + s(26.0), rc.top, rc.right - s(24.0), rc.bottom),
+            ink,
+        );
+        panel.icon(
+            "\u{E76C}",
+            rect(rc.right - s(24.0), rc.top, rc.right - s(6.0), rc.bottom),
+            muted,
+        );
+    }
+
+    let vol_shown = if panel.vol_muted {
+        0.0
+    } else {
+        panel.vol_level.clamp(0.0, 1.0)
+    };
+    draw_slider(
+        panel,
+        (lay.vol_glyph, lay.vol_bar, lay.vol_value),
+        if panel.vol_muted || vol_shown == 0.0 {
+            "\u{E74F}"
+        } else {
+            SPEAKER_ICON
+        },
+        vol_shown,
+        panel.hovered == PanelAction::ToggleMute,
+        a,
+    );
+
+    if let (Some(g), Some(b), Some(v)) = (lay.bright_glyph, lay.bright_bar, lay.bright_value) {
+        draw_slider(
+            panel,
+            (g, b, v),
+            "\u{E706}",
+            f32::from(panel.brightness_state.level) / 100.0,
+            false,
+            a,
+        );
+    }
 
     panel.field(lay.audio_button, a);
     draw_row(
@@ -1346,13 +1567,62 @@ unsafe fn draw_main(panel: &Panel, lay: &Layout, a: f32) {
         );
     }
 
+    let theme_rc = lay.theme_button;
+    panel.field(theme_rc, a);
+    if panel.hovered == PanelAction::ToggleSystemTheme {
+        panel.highlight(theme_rc, a);
+    }
+    panel.icon(
+        if panel.system_light { "\u{E706}" } else { "\u{E708}" },
+        rect(theme_rc.left + s(8.0), theme_rc.top, theme_rc.left + s(32.0), theme_rc.bottom),
+        accent,
+    );
+    panel.text(
+        if panel.system_light { "浅色"
+        } else { "深色" },
+        &panel.label,
+        rect(theme_rc.left + s(34.0), theme_rc.top + s(3.0), theme_rc.right - s(8.0), theme_rc.top + s(24.0)),
+        ink,
+    );
+    panel.text(
+        "系统外观",
+        &panel.small,
+        rect(theme_rc.left + s(34.0), theme_rc.top + s(22.0), theme_rc.right - s(8.0), theme_rc.bottom - s(3.0)),
+        muted,
+    );
+
+    let dnd_rc = lay.dnd_button;
+    panel.field(dnd_rc, a);
+    if panel.do_not_disturb {
+        panel.highlight(dnd_rc, a * 0.9);
+    } else if panel.hovered == PanelAction::ToggleDoNotDisturb {
+        panel.highlight(dnd_rc, a);
+    }
+    panel.icon(
+        "\u{EA8F}",
+        rect(dnd_rc.left + s(8.0), dnd_rc.top, dnd_rc.left + s(32.0), dnd_rc.bottom),
+        if panel.do_not_disturb { accent } else { muted },
+    );
+    panel.text(
+        if panel.do_not_disturb { "勿扰已开" } else { "勿扰模式" },
+        &panel.label,
+        rect(dnd_rc.left + s(34.0), dnd_rc.top + s(3.0), dnd_rc.right - s(8.0), dnd_rc.top + s(24.0)),
+        ink,
+    );
+    panel.text(
+        if panel.do_not_disturb { "已静音提醒" } else { "允许提醒" },
+        &panel.small,
+        rect(dnd_rc.left + s(34.0), dnd_rc.top + s(22.0), dnd_rc.right - s(8.0), dnd_rc.bottom - s(3.0)),
+        muted,
+    );
+
     let (mode, detail) = keep_awake_copy(panel.keep_awake);
     panel.field(lay.awake_button, a);
     draw_row(
         panel,
         lay.awake_button,
         Row {
-            icon: "\u{E708}",
+            icon: "\u{E823}",
             title: "防休眠",
             detail: Some(&detail),
             end: RowEnd::Label(mode),
@@ -1360,6 +1630,75 @@ unsafe fn draw_main(panel: &Panel, lay: &Layout, a: f32) {
         panel.hovered == PanelAction::CycleKeepAwake,
         a,
     );
+
+    if let (Some(card), Some(prev_rc), Some(play_rc), Some(next_rc)) = (
+        lay.media_card,
+        lay.media_prev,
+        lay.media_play,
+        lay.media_next,
+    ) {
+        panel.field(card, a);
+        let art_sz = s(40.0);
+        let art_top = (card.top + card.bottom - art_sz) * 0.5;
+        let art_rc = rect(card.left + s(9.0), art_top, card.left + s(9.0) + art_sz, art_top + art_sz);
+        if let Some(bmp) = &panel.media_bitmap {
+            panel.glass.dc().DrawBitmap(
+                bmp,
+                Some(&art_rc),
+                a,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            );
+        } else {
+            fill_round(
+                panel.glass.dc(),
+                &panel.brush,
+                art_rc,
+                s(8.0),
+                material_color(panel.material.accent_rgb, 0.16 * a),
+            );
+            panel.icon("\u{E8D6}", art_rc, accent);
+        }
+        let text_left = art_rc.right + s(10.0);
+        let text_right = prev_rc.left - s(6.0);
+        let mid = (card.top + card.bottom) * 0.5;
+        panel.text(
+            &panel.media_state.title,
+            &panel.label,
+            rect(text_left, card.top + s(7.0), text_right, mid + s(2.0)),
+            ink,
+        );
+        let sub = if panel.media_state.artist.is_empty() {
+            "正在播放"
+        } else {
+            panel.media_state.artist.as_str()
+        };
+        panel.text(
+            sub,
+            &panel.small,
+            rect(text_left, mid + s(1.0), text_right, card.bottom - s(7.0)),
+            muted,
+        );
+        for (rc, glyph, act) in [
+            (prev_rc, "\u{E892}", PanelAction::MediaPrev),
+            (
+                play_rc,
+                if panel.media_state.playing {
+                    "\u{E769}"
+                } else {
+                    "\u{E768}"
+                },
+                PanelAction::MediaPlayPause,
+            ),
+            (next_rc, "\u{E893}", PanelAction::MediaNext),
+        ] {
+            if panel.hovered == act {
+                panel.highlight(rc, a);
+            }
+            panel.icon(glyph, rc, ink);
+        }
+    }
 
     panel.divider(
         lay.status.left,
@@ -1830,7 +2169,7 @@ unsafe fn render_frame(panel: &Panel, content_changed: bool, now: Instant) {
 }
 
 unsafe fn paint_panel(panel: &Panel, a: f32, content_ty: f32) {
-    let lay = layout(panel.width, panel.height, panel.dpi);
+    let lay = main_layout_for_panel(panel);
     let dc = panel.glass.dc();
     dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
     draw_panel_background(panel, 1.0);
@@ -1911,8 +2250,8 @@ unsafe fn transition_visibility(hwnd: HWND, panel: &mut Panel, closing: bool) {
         Instant::now() - GENIE_DURATION
     };
     panel.animating = true;
-    if panel.dragging {
-        panel.dragging = false;
+    if panel.drag_target.is_some() {
+        panel.drag_target = None;
         let _ = ReleaseCapture();
     }
     render_frame(panel, false, Instant::now());
@@ -1923,7 +2262,7 @@ unsafe fn transition_visibility(hwnd: HWND, panel: &mut Panel, closing: bool) {
 }
 
 unsafe fn handle_press(hwnd: HWND, panel: &mut Panel, x: f32, y: f32) {
-    let lay = layout(panel.width, panel.height, panel.dpi);
+    let lay = main_layout_for_panel(panel);
     match action_at(panel, x, y) {
         PanelAction::ToggleMute => {
             if let Some(muted) = panel.audio.as_ref().map(|audio| {
@@ -1936,38 +2275,60 @@ unsafe fn handle_press(hwnd: HWND, panel: &mut Panel, x: f32, y: f32) {
             render(panel);
         }
         PanelAction::StartVolumeDrag => {
-            panel.dragging = true;
+            panel.drag_target = Some(DragTarget::Volume);
             let _ = SetCapture(hwnd);
-            apply_slider(panel, &lay, x, y);
+            apply_slider(panel, &lay, DragTarget::Volume, x, y);
+            render(panel);
+        }
+        PanelAction::StartBrightnessDrag => {
+            panel.drag_target = Some(DragTarget::Brightness);
+            let _ = SetCapture(hwnd);
+            apply_slider(panel, &lay, DragTarget::Brightness, x, y);
             render(panel);
         }
         _ => {}
     }
 }
 
-unsafe fn apply_slider(panel: &mut Panel, lay: &Layout, x: f32, y: f32) {
+unsafe fn apply_slider(
+    panel: &mut Panel,
+    lay: &Layout,
+    target: DragTarget,
+    x: f32,
+    y: f32,
+) {
     let Some((x, _)) = panel.genie.source_point(x, y) else {
         return;
     };
-    let bar = lay.vol_bar;
-    let level = ((x - bar.left) / (bar.right - bar.left)).clamp(0.0, 1.0);
-    if let Some(audio) = &panel.audio {
-        audio.set_level(level);
-        // set_level unmutes the system when level > 0; keep the UI snapshot in
-        // sync so the bar and icon reflect the real state after a mute toggle.
-        if level > 0.0 {
-            panel.vol_muted = false;
+    match target {
+        DragTarget::Volume => {
+            let bar = lay.vol_bar;
+            let level = ((x - bar.left) / (bar.right - bar.left)).clamp(0.0, 1.0);
+            if let Some(audio) = &panel.audio {
+                audio.set_level(level);
+                if level > 0.0 {
+                    panel.vol_muted = false;
+                }
+            }
+            panel.vol_level = level;
+        }
+        DragTarget::Brightness => {
+            if let Some(bar) = lay.bright_bar {
+                let level = ((x - bar.left) / (bar.right - bar.left)).clamp(0.0, 1.0);
+                let percent = (level * 100.0).round().clamp(0.0, 100.0) as u8;
+                panel.brightness_state.level = percent;
+                if let Some(ctrl) = &panel.brightness {
+                    ctrl.set_level(percent);
+                }
+            }
         }
     }
-    panel.vol_level = level; // keep the render snapshot in sync with the drag
 }
 
 unsafe fn handle_release(hwnd: HWND, panel: &mut Panel, x: f32, y: f32) {
-    if panel.dragging {
-        panel.dragging = false;
+    if let Some(target) = panel.drag_target.take() {
         let _ = ReleaseCapture();
-        // Ensure the final slider position is painted after the drag ends.
-        apply_slider(panel, &layout(panel.width, panel.height, panel.dpi), x, y);
+        apply_slider(panel, &main_layout_for_panel(panel), target, x, y);
         render(panel);
         return;
     }
@@ -1976,7 +2337,7 @@ unsafe fn handle_release(hwnd: HWND, panel: &mut Panel, x: f32, y: f32) {
 }
 
 fn action_at(panel: &Panel, x: f32, y: f32) -> PanelAction {
-    let lay = layout(panel.width, panel.height, panel.dpi);
+    let lay = main_layout_for_panel(panel);
     let Some((x, y)) = panel.genie.source_point(x, y) else {
         return PanelAction::None;
     };
@@ -2064,7 +2425,10 @@ unsafe fn handle_wifi_status_refresh(hwnd: HWND, panel: &mut Panel) {
 
 unsafe fn run_action(hwnd: HWND, panel: &mut Panel, action: PanelAction) {
     match action {
-        PanelAction::None | PanelAction::ToggleMute | PanelAction::StartVolumeDrag => {}
+        PanelAction::None
+        | PanelAction::ToggleMute
+        | PanelAction::StartVolumeDrag
+        | PanelAction::StartBrightnessDrag => {}
         PanelAction::ShowAudioPanel => {
             panel.audio_devices = sysctl::audio_devices();
             set_panel_view(hwnd, panel, PanelView::Audio);
@@ -2087,9 +2451,55 @@ unsafe fn run_action(hwnd: HWND, panel: &mut Panel, action: PanelAction) {
             panel.input_message = panel.input_methods.status.clone();
             set_panel_view(hwnd, panel, PanelView::Input);
         }
+        PanelAction::OpenSystemAlert => {
+            match panel.system_status.dot_kind() {
+                Some(StatusDotKind::Camera) => {
+                    sysctl::open_privacy_camera_settings();
+                    let _ = DestroyWindow(hwnd);
+                }
+                Some(StatusDotKind::Microphone) => {
+                    sysctl::open_privacy_microphone_settings();
+                    let _ = DestroyWindow(hwnd);
+                }
+                Some(StatusDotKind::LowBattery) => {
+                    panel.battery = sysctl::battery();
+                    set_panel_view(hwnd, panel, PanelView::Battery);
+                }
+                Some(StatusDotKind::NetworkOffline) => {
+                    run_action(hwnd, panel, PanelAction::ShowNetworkPanel);
+                }
+                None => {}
+            }
+        }
+        PanelAction::ToggleSystemTheme => {
+            let next = !panel.system_light;
+            if sysctl::set_system_light_theme(next) {
+                panel.system_light = next;
+                render(panel);
+            }
+        }
+        PanelAction::ToggleDoNotDisturb => {
+            panel.do_not_disturb = crate::toggle_do_not_disturb(panel.owner);
+            render(panel);
+        }
         PanelAction::CycleKeepAwake => {
             panel.keep_awake = crate::cycle_keep_awake(panel.owner);
             render(panel);
+        }
+        PanelAction::MediaPrev => {
+            if let Some(media) = &panel.media {
+                media.send(MediaCommand::Previous);
+            }
+        }
+        PanelAction::MediaPlayPause => {
+            if let Some(media) = &panel.media {
+                media.send(MediaCommand::TogglePlayPause);
+            }
+        }
+        PanelAction::MediaNext => {
+            if let Some(media) = &panel.media {
+                media.send(MediaCommand::Next);
+            }
         }
         PanelAction::ShowBatteryPanel => {
             panel.battery = sysctl::battery();
@@ -2275,16 +2685,74 @@ unsafe fn run_action(hwnd: HWND, panel: &mut Panel, action: PanelAction) {
     }
 }
 
+unsafe fn main_panel_height_for_panel(panel: &Panel) -> f32 {
+    main_panel_height(
+        panel.system_status.is_active(),
+        panel.brightness_state.available,
+        panel.media_state.active,
+    )
+}
+
+unsafe fn resize_main_panel(hwnd: HWND, panel: &mut Panel) {
+    if panel.view != PanelView::Main {
+        return;
+    }
+    let width_i = (PANEL_W * panel.dpi).round() as i32;
+    let height_i = (main_panel_height_for_panel(panel) * panel.dpi).round() as i32;
+    if width_i as f32 == panel.width && height_i as f32 == panel.height {
+        return;
+    }
+    let mut wr = RECT::default();
+    if GetWindowRect(hwnd, &mut wr).is_ok() {
+        let mut x = wr.left;
+        let mut y = panel.anchor_bottom - height_i;
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let monitor = MonitorFromPoint(
+            POINT {
+                x: wr.left + (wr.right - wr.left) / 2,
+                y: panel.anchor_bottom,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let margin = (WORK_MARGIN * panel.dpi) as i32;
+            x = crate::geometry::fit_axis(x, width_i, info.rcWork.left, info.rcWork.right, margin);
+            y = crate::geometry::fit_axis(y, height_i, info.rcWork.top, info.rcWork.bottom, margin);
+        }
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width_i, height_i, SWP_NOACTIVATE);
+    }
+    if let Err(error) = panel.glass.resize(width_i as u32, height_i as u32) {
+        crate::glass::report_present_error(
+            panel.owner,
+            hwnd,
+            "控制中心 GPU 调整尺寸失败",
+            error,
+            &RENDER_ERROR_POSTED,
+        );
+        return;
+    }
+    panel.genie.resize(width_i, height_i);
+    panel.width = width_i as f32;
+    panel.height = height_i as f32;
+}
+
 unsafe fn set_panel_view(hwnd: HWND, panel: &mut Panel, view: PanelView) {
-    let (width, height) = panel_size_for_view(
-        view,
-        panel.dpi,
-        &panel.audio_devices,
-        &panel.wifi_networks,
-        panel.selected_wifi,
-        &panel.bluetooth_devices,
-        &panel.input_methods,
-    );
+    let (width, height) = if view == PanelView::Main {
+        (PANEL_W * panel.dpi, main_panel_height_for_panel(panel) * panel.dpi)
+    } else {
+        panel_size_for_view(
+            view,
+            panel.dpi,
+            &panel.audio_devices,
+            &panel.wifi_networks,
+            panel.selected_wifi,
+            &panel.bluetooth_devices,
+            &panel.input_methods,
+        )
+    };
     let width_i = width.round() as i32;
     let height_i = height.round() as i32;
     let mut wr = RECT::default();
@@ -2344,7 +2812,7 @@ unsafe fn set_panel_view(hwnd: HWND, panel: &mut Panel, view: PanelView) {
     panel.width = width_i as f32;
     panel.height = height_i as f32;
     panel.hovered = PanelAction::None;
-    panel.dragging = false;
+    panel.drag_target = None;
     panel.view_anim_start = Instant::now()
         - Duration::from_secs_f32(if panel.reduced_motion || !switching_page {
             1.0
@@ -2356,9 +2824,9 @@ unsafe fn set_panel_view(hwnd: HWND, panel: &mut Panel, view: PanelView) {
 }
 
 unsafe fn handle_move(panel: &mut Panel, x: f32, y: f32) {
-    let lay = layout(panel.width, panel.height, panel.dpi);
-    if panel.dragging {
-        apply_slider(panel, &lay, x, y);
+    let lay = main_layout_for_panel(panel);
+    if let Some(target) = panel.drag_target {
+        apply_slider(panel, &lay, target, x, y);
         render(panel);
         return;
     }
@@ -2396,7 +2864,11 @@ unsafe fn create_panel(
         work.right - work.left,
         work.bottom - work.top,
     );
-    let (logical_w, logical_h) = panel_size(PanelView::Main, dpi);
+    let system_status = crate::dock_system_status(dock_hwnd);
+    let (logical_w, logical_h) = (
+        PANEL_W * dpi,
+        main_panel_height(system_status.is_active(), false, false) * dpi,
+    );
     let width = logical_w.round() as i32;
     let height = logical_h.round() as i32;
 
@@ -2494,6 +2966,15 @@ unsafe fn create_panel(
         input_message: None,
         vol_level,
         vol_muted,
+        brightness: None,
+        brightness_state: BrightnessState::default(),
+        media: None,
+        media_state: MediaSnapshot::default(),
+        media_bitmap: None,
+        media_bitmap_rev: 0,
+        system_light: sysctl::system_uses_light_theme(),
+        do_not_disturb: crate::dock_do_not_disturb(dock_hwnd),
+        system_status,
         keep_awake: crate::dock_keep_awake_status(dock_hwnd),
         battery: sysctl::battery(),
         clock: sysctl::clock(),
@@ -2502,7 +2983,7 @@ unsafe fn create_panel(
         height: height as f32,
         anchor_bottom: y + height,
         hovered: PanelAction::None,
-        dragging: false,
+        drag_target: None,
         reduced_motion: crate::dock_layout(dock_hwnd).reduce_motion,
         genie: PanelGenie::new(width, height, anchor_cx - x, button_width),
         animate_visibility: animate_open,
@@ -2518,6 +2999,8 @@ unsafe fn create_panel(
         view_anim_start: Instant::now() - Duration::from_secs(1),
         view_direction: 1.0,
     }));
+    (*panel).brightness = Some(BrightnessControl::start(hwnd, monitor, WM_CC_BRIGHTNESS_READY));
+    (*panel).media = Some(MediaController::start(hwnd, WM_CC_MEDIA_READY));
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, panel as isize);
     PANEL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
@@ -2628,6 +3111,51 @@ pub unsafe fn sync_volume(level: f32, muted: bool) {
     }
 }
 
+pub unsafe fn refresh_do_not_disturb(dnd: bool) {
+    let raw = PANEL_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    if !IsWindow(hwnd).as_bool() {
+        return;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Panel;
+    if ptr.is_null() {
+        return;
+    }
+    let panel = &mut *ptr;
+    if panel.do_not_disturb != dnd {
+        panel.do_not_disturb = dnd;
+        if panel.view == PanelView::Main {
+            render(panel);
+        }
+    }
+}
+
+pub unsafe fn refresh_system_status(status: SystemStatus) {
+    let raw = PANEL_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    if !IsWindow(hwnd).as_bool() {
+        return;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Panel;
+    if ptr.is_null() {
+        return;
+    }
+    let panel = &mut *ptr;
+    if panel.system_status != status {
+        panel.system_status = status;
+        if panel.view == PanelView::Main {
+            resize_main_panel(hwnd, panel);
+            render(panel);
+        }
+    }
+}
+
 /// Release the popup's GPU resources before the owner enters exit cleanup.
 pub unsafe fn shutdown() {
     RENDER_ERROR_POSTED.store(false, Ordering::Relaxed);
@@ -2722,6 +3250,60 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_CHAR | WM_TIMER
                 if !ptr.is_null() && (*ptr).closing =>
             {
+                LRESULT(0)
+            }
+            WM_CC_BRIGHTNESS_READY if !ptr.is_null() => {
+                let panel = &mut *ptr;
+                if let Some(ctrl) = &panel.brightness {
+                    let next = ctrl.snapshot();
+                    if panel.brightness_state != next {
+                        panel.brightness_state = next;
+                        if panel.view == PanelView::Main {
+                            resize_main_panel(hwnd, panel);
+                            render(panel);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CC_MEDIA_READY if !ptr.is_null() => {
+                let panel = &mut *ptr;
+                if let Some(media) = &panel.media {
+                    let next = media.snapshot();
+                    if next.thumb_revision != panel.media_bitmap_rev {
+                        panel.media_bitmap = next.thumbnail.as_ref().and_then(|thumb| {
+                            let props = D2D1_BITMAP_PROPERTIES1 {
+                                pixelFormat: D2D1_PIXEL_FORMAT {
+                                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                                },
+                                dpiX: 96.0,
+                                dpiY: 96.0,
+                                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                                ..Default::default()
+                            };
+                            panel
+                                .glass
+                                .dc()
+                                .CreateBitmap(
+                                    D2D_SIZE_U {
+                                        width: thumb.width,
+                                        height: thumb.height,
+                                    },
+                                    Some(thumb.bgra.as_ptr().cast()),
+                                    thumb.width * 4,
+                                    &props,
+                                )
+                                .ok()
+                        });
+                        panel.media_bitmap_rev = next.thumb_revision;
+                    }
+                    panel.media_state = next;
+                    if panel.view == PanelView::Main {
+                        resize_main_panel(hwnd, panel);
+                        render(panel);
+                    }
+                }
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == WIFI_REFRESH_TIMER => {
@@ -3339,5 +3921,24 @@ mod tests {
             ),
             PanelAction::CycleInputMethod
         );
+    }
+
+    #[test]
+    fn dynamic_main_layout_fits_alert_brightness_and_media_within_budget() {
+        let base_h = main_panel_height(false, false, false);
+        let full_h = main_panel_height(true, true, true);
+        assert_eq!(base_h, PANEL_H);
+        assert!(full_h <= MAX_PANEL_H);
+        let lay = main_layout_for(PANEL_W, full_h, 1.0, true, true, true);
+        let alert = lay.alert_banner.unwrap();
+        let bright = lay.bright_row.unwrap();
+        let media = lay.media_card.unwrap();
+        let play = lay.media_play.unwrap();
+        assert_eq!(main_action_at(&lay, alert.left + 4.0, alert.top + 4.0), PanelAction::OpenSystemAlert);
+        assert_eq!(main_action_at(&lay, bright.left + 4.0, bright.top + 4.0), PanelAction::StartBrightnessDrag);
+        assert_eq!(main_action_at(&lay, lay.theme_button.left + 4.0, lay.theme_button.top + 4.0), PanelAction::ToggleSystemTheme);
+        assert_eq!(main_action_at(&lay, lay.dnd_button.left + 4.0, lay.dnd_button.top + 4.0), PanelAction::ToggleDoNotDisturb);
+        assert_eq!(main_action_at(&lay, play.left + 4.0, play.top + 4.0), PanelAction::MediaPlayPause);
+        assert!(media.bottom < lay.status.top);
     }
 }
