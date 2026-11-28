@@ -126,6 +126,33 @@ pub struct Settings {
     pub agent_keep_awake: bool,
     /// Quiet mode: suppresses Agent Waiting bounce and collapsed-edge glow.
     pub do_not_disturb: bool,
+    /// Render macOS-style uniform rounded squircle tiles behind application icons.
+    pub uniform_icon_tiles: bool,
+    /// Show the right-side Recycle Bin / Trash slot on the dock.
+    pub trash_enabled: bool,
+    /// macOS-style launch bounce and Genie minimize/restore window animation from the dock.
+    pub launch_animation: bool,
+}
+
+fn resolve_effective_theme(
+    theme: ThemePreset,
+    follow_system: bool,
+    system_light: bool,
+) -> ThemePreset {
+    if !follow_system {
+        return theme;
+    }
+    if matches!(theme, ThemePreset::Macos | ThemePreset::MacosDark) {
+        if system_light {
+            ThemePreset::Macos
+        } else {
+            ThemePreset::MacosDark
+        }
+    } else if system_light {
+        ThemePreset::Glass
+    } else {
+        ThemePreset::Compact
+    }
 }
 
 impl Settings {
@@ -151,11 +178,7 @@ impl Settings {
                 Some(&mut light as *mut _ as *mut core::ffi::c_void),
                 Some(&mut size),
             );
-            if light == 0 {
-                ThemePreset::Compact
-            } else {
-                ThemePreset::Glass
-            }
+            resolve_effective_theme(self.theme, true, light != 0)
         }
     }
 }
@@ -182,6 +205,9 @@ impl Default for Settings {
             agent_history_minutes: 30,
             agent_keep_awake: true,
             do_not_disturb: false,
+            uniform_icon_tiles: false,
+            trash_enabled: true,
+            launch_animation: true,
         }
     }
 }
@@ -195,7 +221,7 @@ const HEADER: &str = "\
 # taskbar_mode = \"show\" | \"autohide\" | \"hidden\"
 # drawer_enabled = true | false  (show the app-drawer button on the dock)
 # hide_desktop_icons = true | false  (hide the Windows desktop icons while running)
-# theme = \"glass\" | \"compact\" | \"solid\" | \"macos\" | \"contrast\"
+# theme = \"glass\" | \"compact\" | \"solid\" | \"macos\" | \"macos-dark\" | \"contrast\"
 # dock_style = \"pill\" | \"hairline\" | \"islands\" | \"shelf\" | \"tiles\" | \"fluent\"
 # agent_zone_enabled = true | false  (group AI agents in the right-side Agent zone)
 # agent_shimmer = true | false       (faint slow shimmer on active Running agent icons)
@@ -203,6 +229,9 @@ const HEADER: &str = "\
 # agent_history_minutes = 30         (idle history window; 0 = unlimited; active/Done always shown)
 # agent_keep_awake = true | false    (prevent system sleep while Track B agents are Running)
 # do_not_disturb = false             (suppress Agent bounce and collapsed-edge glow)
+# uniform_icon_tiles = false         (wrap app icons in uniform macOS squircle tiles)
+# trash_enabled = true               (show the right-side Recycle Bin / Trash slot)
+# launch_animation = true            (smooth macOS-style scale transition when opening/restoring apps)
 ";
 
 fn settings_path() -> PathBuf {
@@ -326,6 +355,15 @@ fn parse_line_into(settings: &mut Settings, line: &str) {
         "do_not_disturb" => {
             settings.do_not_disturb = value.eq_ignore_ascii_case("true");
         }
+        "uniform_icon_tiles" => {
+            settings.uniform_icon_tiles = value.eq_ignore_ascii_case("true");
+        }
+        "trash_enabled" => {
+            settings.trash_enabled = value.eq_ignore_ascii_case("true");
+        }
+        "launch_animation" => {
+            settings.launch_animation = value.eq_ignore_ascii_case("true");
+        }
         _ => {}
     }
 }
@@ -345,13 +383,16 @@ pub fn save(settings: &Settings) -> io::Result<()> {
         settings.dock_style.as_str()
     );
     body.push_str(&format!(
-        "agent_zone_enabled = {}\nagent_shimmer = {}\nagent_bounce_waiting = {}\nagent_history_minutes = {}\nagent_keep_awake = {}\ndo_not_disturb = {}\n",
+        "agent_zone_enabled = {}\nagent_shimmer = {}\nagent_bounce_waiting = {}\nagent_history_minutes = {}\nagent_keep_awake = {}\ndo_not_disturb = {}\nuniform_icon_tiles = {}\ntrash_enabled = {}\nlaunch_animation = {}\n",
         settings.agent_zone_enabled,
         settings.agent_shimmer,
         settings.agent_bounce_waiting,
         settings.agent_history_minutes,
         settings.agent_keep_awake,
-        settings.do_not_disturb
+        settings.do_not_disturb,
+        settings.uniform_icon_tiles,
+        settings.trash_enabled,
+        settings.launch_animation
     ));
     body.push_str(&format!("icon_size = {}\nmagnification = {}\nbottom_gap = {}\nopacity = {}\npreview_delay_ms = {}\nreduce_motion = {}\nmonitor = {}\nsearch_hotkey = {}\nfollow_system = {}\nintellihide = {}\n",settings.layout.icon_size,settings.layout.magnification,settings.layout.bottom_gap,settings.layout.opacity,settings.layout.preview_delay_ms,settings.layout.reduce_motion,settings.monitor,settings.search_hotkey,settings.follow_system,settings.intellihide));
     crate::atomic::write(&path, body.as_bytes())
@@ -445,6 +486,45 @@ mod layout_settings_regression_tests {
         assert_eq!(s.agent_history_window_secs(), Some(1_800));
         assert!(s.agent_keep_awake);
         assert!(!s.do_not_disturb);
+        assert!(!s.uniform_icon_tiles);
+        assert!(s.trash_enabled);
+        assert!(s.launch_animation);
+    }
+
+    #[test]
+    fn parses_macos_desktop_flags_and_follow_system_dual_glass() {
+        let mut s = Settings::default();
+        for line in
+            "theme = \"macos-dark\"\nuniform_icon_tiles = true\ntrash_enabled = false\nlaunch_animation = false"
+                .lines()
+        {
+            parse_line_into(&mut s, line);
+        }
+        assert_eq!(s.theme, ThemePreset::MacosDark);
+        assert!(s.uniform_icon_tiles);
+        assert!(!s.trash_enabled);
+        assert!(!s.launch_animation);
+
+        assert_eq!(
+            resolve_effective_theme(ThemePreset::Macos, true, true),
+            ThemePreset::Macos
+        );
+        assert_eq!(
+            resolve_effective_theme(ThemePreset::Macos, true, false),
+            ThemePreset::MacosDark
+        );
+        assert_eq!(
+            resolve_effective_theme(ThemePreset::MacosDark, true, true),
+            ThemePreset::Macos
+        );
+        assert_eq!(
+            resolve_effective_theme(ThemePreset::Glass, true, false),
+            ThemePreset::Compact
+        );
+        assert_eq!(
+            resolve_effective_theme(ThemePreset::MacosDark, false, true),
+            ThemePreset::MacosDark
+        );
     }
 
     #[test]

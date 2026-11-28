@@ -42,7 +42,7 @@ fn choices(values: &[u32], suffix: &str) -> Vec<(u32, String)> {
         .map(|v| (*v, format!("{v}{suffix}")))
         .collect()
 }
-fn current(settings: Settings) -> [u32; 11] {
+fn current(settings: Settings) -> [u32; 14] {
     [
         settings.layout.icon_size,
         settings.layout.magnification,
@@ -55,9 +55,12 @@ fn current(settings: Settings) -> [u32; 11] {
         u32::from(settings.layout.reduce_motion),
         u32::from(settings.intellihide),
         settings.agent_history_minutes,
+        u32::from(settings.uniform_icon_tiles),
+        u32::from(settings.trash_enabled),
+        u32::from(settings.launch_animation),
     ]
 }
-fn apply(mut settings: Settings, values: [u32; 11]) -> Settings {
+fn apply(mut settings: Settings, values: [u32; 14]) -> Settings {
     settings.layout.icon_size = values[0];
     settings.layout.magnification = values[1];
     settings.layout.bottom_gap = values[2];
@@ -69,6 +72,9 @@ fn apply(mut settings: Settings, values: [u32; 11]) -> Settings {
     settings.layout.reduce_motion = values[8] != 0;
     settings.intellihide = values[9] != 0;
     settings.agent_history_minutes = values[10];
+    settings.uniform_icon_tiles = values[11] != 0;
+    settings.trash_enabled = values[12] != 0;
+    settings.launch_animation = values[13] != 0;
     settings
 }
 
@@ -79,6 +85,9 @@ pub fn merge_preview(mut committed: Settings, preview: Settings) -> Settings {
     committed.follow_system = preview.follow_system;
     committed.intellihide = preview.intellihide;
     committed.agent_history_minutes = preview.agent_history_minutes;
+    committed.uniform_icon_tiles = preview.uniform_icon_tiles;
+    committed.trash_enabled = preview.trash_enabled;
+    committed.launch_animation = preview.launch_animation;
     committed
 }
 
@@ -157,10 +166,10 @@ pub unsafe fn show(owner: HWND, dock: HWND, settings: Settings) {
     let area = crate::geometry::work_area(bounds.left, bounds.top);
     let dpi = GetDpiForWindow(owner).max(96) as f32 / 96.0;
     let scale = dpi
-        .min((area.bottom - area.top - 48).max(1) as f32 / 586.0)
+        .min((area.bottom - area.top - 48).max(1) as f32 / 694.0)
         .min((area.right - area.left - 24).max(1) as f32 / 450.0);
     let width = (450.0 * scale) as i32;
-    let height = (586.0 * scale) as i32;
+    let height = (694.0 * scale) as i32;
     let x = crate::geometry::fit_axis(bounds.left, width, area.left, area.right, 8);
     let y = crate::geometry::fit_axis(bounds.top, height, area.top, area.bottom, 8);
     let Ok(hwnd) = CreateWindowExW(
@@ -258,6 +267,18 @@ pub unsafe fn show(owner: HWND, dock: HWND, settings: Settings) {
                 (0, "全部历史".into()),
             ],
         },
+        Field {
+            label: "统一 macOS 图标底板",
+            choices: bools(),
+        },
+        Field {
+            label: "显示废纸篓",
+            choices: bools(),
+        },
+        Field {
+            label: "应用打开缩放动画",
+            choices: bools(),
+        },
     ];
     let values = current(settings);
     let mut controls = Vec::new();
@@ -315,7 +336,7 @@ pub unsafe fn show(owner: HWND, dock: HWND, settings: Settings) {
         },
         0,
         0,
-        (16, 418, 408, 48),
+        (16, 526, 408, 48),
         scale,
         font,
     );
@@ -325,7 +346,7 @@ pub unsafe fn show(owner: HWND, dock: HWND, settings: Settings) {
         "预览",
         BS_PUSHBUTTON as u32,
         201,
-        (16, 486, 90, 28),
+        (16, 594, 90, 28),
         scale,
         font,
     );
@@ -335,7 +356,7 @@ pub unsafe fn show(owner: HWND, dock: HWND, settings: Settings) {
         "恢复默认",
         BS_PUSHBUTTON as u32,
         204,
-        (114, 486, 90, 28),
+        (114, 594, 90, 28),
         scale,
         font,
     );
@@ -345,7 +366,7 @@ pub unsafe fn show(owner: HWND, dock: HWND, settings: Settings) {
         "保存",
         BS_DEFPUSHBUTTON as u32,
         202,
-        (236, 486, 90, 28),
+        (236, 594, 90, 28),
         scale,
         font,
     );
@@ -355,7 +376,7 @@ pub unsafe fn show(owner: HWND, dock: HWND, settings: Settings) {
         "取消",
         BS_PUSHBUTTON as u32,
         203,
-        (334, 486, 90, 28),
+        (334, 594, 90, 28),
         scale,
         font,
     );
@@ -514,13 +535,22 @@ mod tests {
         values[0] = 64;
         values[6] = 0;
         values[10] = 1440;
+        values[11] = 1;
+        values[12] = 0;
+        values[13] = 0;
         let draft = apply(original, values);
         assert_eq!(draft.layout.icon_size, 64);
         assert_eq!(draft.search_hotkey, 0);
         assert_eq!(draft.agent_history_minutes, 1440);
+        assert!(draft.uniform_icon_tiles);
+        assert!(!draft.trash_enabled);
+        assert!(!draft.launch_animation);
         assert!(draft.hide_desktop_icons);
         assert_eq!(original.layout.icon_size, 50);
         assert_eq!(original.agent_history_minutes, 30);
+        assert!(!original.uniform_icon_tiles);
+        assert!(original.trash_enabled);
+        assert!(original.launch_animation);
     }
 
     #[test]

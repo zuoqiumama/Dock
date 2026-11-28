@@ -1,7 +1,7 @@
 //! Dock model + magnification math + frame-rate-independent easing.
 //! Pure logic, no Win32 — keeps the "fluid" feel in one testable place.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::agent_state::AgentState;
 use crate::content::ContentKind;
@@ -20,6 +20,9 @@ pub const EASE_TAU: f32 = 0.030; // seconds; smaller = snappier (tighter cursor 
 pub const CORNER: f32 = 0.24; // icon corner radius as a fraction of icon size
 pub const BOUNCE_DUR: f32 = 0.45; // seconds for the click hop
 pub const BOUNCE_AMP: f32 = 0.42; // hop height as a fraction of icon size
+const LAUNCH_BOUNCE_DWELL: f32 = 0.14; // brief macOS-style pause at baseline between launch hops
+const LAUNCH_BOUNCE_MAX_HOPS: u8 = 6;
+const LAUNCH_BOUNCE_TTL: Duration = Duration::from_secs(6);
 pub const REVEAL_TAU: f32 = 0.14; // auto-hide slide smoothing (seconds)
 pub const HIDE_SLIVER: f32 = 3.0; // visible sliver when hidden (logical px)
 pub const TRIGGER_PX: f32 = 4.0; // bottom hot-zone height that reveals the dock
@@ -106,6 +109,7 @@ pub enum ItemRole {
     SystemTray,   // opens Explorer's hidden notification icons
     Drawer,       // opens the glass app drawer (all desktop programs)
     Overflow,     // reachable applications that do not fit the current monitor
+    Trash,        // macOS-style right-side Recycle Bin slot
 }
 
 impl ItemRole {
@@ -126,6 +130,7 @@ pub enum ItemKey {
     SystemTray,
     Drawer,
     Overflow,
+    Trash,
     Pinned(String),  // by launch path (falls back to icon source, then label)
     Running(String), // by application group key
     Agent(String),   // by normalized agent id ("antigravity", "codex", "dsh", ...)
@@ -197,6 +202,7 @@ impl DockItem {
             ItemRole::SystemTray => ItemKey::SystemTray,
             ItemRole::Drawer => ItemKey::Drawer,
             ItemRole::Overflow => ItemKey::Overflow,
+            ItemRole::Trash => ItemKey::Trash,
             ItemRole::Running => ItemKey::Running(
                 self.group_key
                     .clone()
@@ -272,6 +278,23 @@ pub struct Frame {
     pub pill: (f32, f32, f32, f32), // left, top, right, bottom
 }
 
+/// Ballistic gravity parabola for icon hops: 0 at phase 0 and 1, peaking at 1.0 at
+/// phase 0.5 with crisp ground-contact acceleration like the macOS Dock.
+pub fn parabolic_bounce(phase: f32) -> f32 {
+    let p = phase.clamp(0.0, 1.0);
+    4.0 * p * (1.0 - p)
+}
+
+struct LaunchBounce {
+    key: ItemKey,
+    match_path: Option<String>,
+    match_label: String,
+    dwell: f32,
+    hops_remaining: u8,
+    finishing: bool,
+    deadline: Instant,
+}
+
 pub struct Dock {
     pub items: Vec<DockItem>,
     pub foreground: Option<isize>,
@@ -308,6 +331,9 @@ pub struct Dock {
     pub edge_glow: Option<AgentState>,
     pub collapsed_strip: bool,
     pub strip_h: f32,
+    pub uniform_icon_tiles: bool,
+    pub trash_count: u64,
+    launch_bounce: Option<LaunchBounce>,
 }
 
 pub fn effective_bottom_gap(style: DockStyle, preferences: crate::settings::Layout) -> f32 {
@@ -437,7 +463,12 @@ pub fn limit_items(
     }
     let at = items
         .iter()
-        .position(|i| matches!(i.role, ItemRole::SystemTray | ItemRole::Control))
+        .position(|i| {
+            matches!(
+                i.role,
+                ItemRole::SystemTray | ItemRole::Control | ItemRole::Trash
+            )
+        })
         .unwrap_or(items.len());
     items.insert(at, crate::apps::overflow_item());
     while window_size_with(&items, dpi, preferences, theme).0 > width {
@@ -497,6 +528,9 @@ impl Dock {
             edge_glow: None,
             collapsed_strip: false,
             strip_h: (6.0 * dpi).round().max(4.0),
+            uniform_icon_tiles: false,
+            trash_count: 0,
+            launch_bounce: None,
         }
     }
 
@@ -631,6 +665,81 @@ impl Dock {
         }
     }
 
+    /// Start a continuous macOS-style cold-launch bounce on `key` until its window
+    /// opens (or the safety ceiling expires).
+    pub fn start_launch_bounce(
+        &mut self,
+        key: ItemKey,
+        match_path: Option<String>,
+        match_label: String,
+    ) {
+        let Some(idx) = self
+            .items
+            .iter()
+            .enumerate()
+            .position(|(i, item)| self.slots[i].presence_target > 0.0 && item.key() == key)
+        else {
+            return;
+        };
+        self.slots[idx].bounce = 1.0;
+        self.launch_bounce = Some(LaunchBounce {
+            key,
+            match_path,
+            match_label,
+            dwell: LAUNCH_BOUNCE_DWELL,
+            hops_remaining: LAUNCH_BOUNCE_MAX_HOPS,
+            finishing: false,
+            deadline: Instant::now() + LAUNCH_BOUNCE_TTL,
+        });
+    }
+
+    pub fn has_launch_bounce(&self) -> bool {
+        self.launch_bounce.is_some()
+    }
+
+    /// Mark an active cold-launch bounce to land gracefully at baseline if the newly
+    /// appeared window matches the launched app. Never cuts an airborne hop mid-flight.
+    pub fn finish_launch_bounce_if_matches(&mut self, exe_path: Option<&str>, title: &str) -> bool {
+        let Some(lb) = self.launch_bounce.as_mut() else {
+            return false;
+        };
+        let path_matches = match (lb.match_path.as_deref(), exe_path) {
+            (Some(launch_path), Some(exe)) => {
+                crate::apps::exe_matches(launch_path, &crate::app_identity::normalize(exe))
+            }
+            _ => false,
+        };
+        let label = lb.match_label.trim();
+        let title_matches = !label.is_empty()
+            && title
+                .to_ascii_lowercase()
+                .contains(&label.to_ascii_lowercase());
+        if path_matches || title_matches {
+            lb.finishing = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Mark an active cold-launch bounce to finish once its own Dock slot has live windows.
+    pub fn finish_launch_bounce_if_key_running(&mut self) {
+        let Some(lb) = self.launch_bounce.as_mut() else {
+            return;
+        };
+        if self.items.iter().enumerate().any(|(idx, item)| {
+            self.slots[idx].presence_target > 0.0
+                && item.key() == lb.key
+                && !item.windows.is_empty()
+        }) {
+            lb.finishing = true;
+        }
+    }
+
+    pub fn cancel_launch_bounce(&mut self) {
+        self.launch_bounce = None;
+    }
+
     /// Reset the frame clock when the blocking message loop wakes an idle Dock.
     pub fn wake_animation_clock(&mut self) {
         self.last = Instant::now();
@@ -689,6 +798,7 @@ impl Dock {
     pub fn tick(&mut self) -> bool {
         if self.preferences.reduce_motion {
             self.reveal = self.reveal_target;
+            self.launch_bounce = None;
             for (i, slot) in self.slots.iter_mut().enumerate() {
                 slot.scale = 1.0;
                 slot.bounce = 0.0;
@@ -829,6 +939,29 @@ impl Dock {
             }
         }
         self.had_cursor = self.cursor_x.is_some();
+        if let Some(mut lb) = self.launch_bounce.take() {
+            if let Some(idx) =
+                self.items.iter().enumerate().position(|(i, item)| {
+                    self.slots[i].presence_target > 0.0 && item.key() == lb.key
+                })
+            {
+                if self.slots[idx].bounce > 0.0 {
+                    self.launch_bounce = Some(lb);
+                } else if lb.finishing || lb.hops_remaining == 0 || now >= lb.deadline {
+                    // Landed cleanly at baseline; launch bounce is done.
+                } else if lb.dwell > 0.0 {
+                    lb.dwell = (lb.dwell - dt).max(0.0);
+                    moving = true;
+                    self.launch_bounce = Some(lb);
+                } else {
+                    self.slots[idx].bounce = 1.0;
+                    lb.hops_remaining -= 1;
+                    lb.dwell = LAUNCH_BOUNCE_DWELL;
+                    moving = true;
+                    self.launch_bounce = Some(lb);
+                }
+            }
+        }
         moving
     }
 
@@ -964,8 +1097,8 @@ impl Dock {
         let baseline = shown_baseline + (1.0 - self.reveal) * self.hide_slide();
         let mut icons = Vec::with_capacity(n);
         for (i, &cx) in centers.iter().enumerate() {
-            // single smooth hop: 0 at phase 1 -> peak at 0.5 -> 0 at phase 0
-            let bounce_y = (self.slots[i].bounce * std::f32::consts::PI).sin() * BOUNCE_AMP * base;
+            // single smooth gravity-parabola hop: 0 at phase 1 -> peak at 0.5 -> 0 at phase 0
+            let bounce_y = parabolic_bounce(self.slots[i].bounce) * BOUNCE_AMP * base;
             icons.push(IconFrame {
                 idx: i,
                 cx,
@@ -2067,5 +2200,98 @@ mod layout_regression_tests {
             compute_edge_glow(false, false, false, [AgentState::Waiting]),
             None
         );
+    }
+
+    #[test]
+    fn parabolic_bounce_peaks_at_midpoint_and_touches_zero_at_edges() {
+        assert_eq!(parabolic_bounce(0.0), 0.0);
+        assert_eq!(parabolic_bounce(1.0), 0.0);
+        assert!((parabolic_bounce(0.5) - 1.0).abs() < 1e-6);
+        assert!((parabolic_bounce(0.25) - 0.75).abs() < 1e-6);
+        assert!((parabolic_bounce(0.75) - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn launch_bounce_hops_with_dwell_and_lands_cleanly_on_match() {
+        let app_path = r"C:\Apps\Editor.exe";
+        let item = DockItem {
+            label: "Editor".to_string(),
+            glyph: "",
+            color: (0.0, 0.0, 0.0),
+            path: Some(app_path.to_string()),
+            icon: None,
+            kind: ContentKind::Application,
+            role: ItemRole::Pinned,
+            hwnd: None,
+            group_key: None,
+            windows: Vec::new(),
+            agent: None,
+        };
+        let mut dock = seeded(vec![start(), item.clone()]);
+        dock.start_launch_bounce(item.key(), Some(app_path.to_string()), "Editor".to_string());
+        assert!(dock.has_launch_bounce());
+        assert_eq!(dock.slots[1].bounce, 1.0);
+
+        // Survives reconciliation when the pinned item remains in the dock.
+        dock.reconcile(vec![start(), item.clone()]);
+        assert!(dock.has_launch_bounce());
+
+        // Land the first hop, enter dwell, then confirm a second hop starts.
+        dock.slots[1].bounce = 0.0;
+        dock.last = Instant::now() - Duration::from_millis(16);
+        assert!(dock.tick());
+        assert!(dock.has_launch_bounce());
+        assert_eq!(dock.slots[1].bounce, 0.0);
+
+        // Exhaust the dwell period.
+        for _ in 0..10 {
+            if dock.slots[1].bounce > 0.0 {
+                break;
+            }
+            dock.last = Instant::now() - Duration::from_millis(20);
+            assert!(dock.tick());
+        }
+        assert_eq!(dock.slots[1].bounce, 1.0);
+
+        // Matching window opens mid-hop: hop must finish down to baseline rather than snapping.
+        assert!(dock.finish_launch_bounce_if_matches(Some(app_path), "Editor - Untitled"));
+        assert!(dock.has_launch_bounce());
+        assert!(dock.slots[1].bounce > 0.0);
+
+        dock.slots[1].bounce = 0.0;
+        dock.last = Instant::now() - Duration::from_millis(16);
+        dock.tick();
+        assert!(!dock.has_launch_bounce());
+    }
+
+    #[test]
+    fn launch_bounce_respects_running_slot_and_reduce_motion() {
+        let mut app_item = pinned(r"C:\Apps\Mail.exe", None);
+        app_item.label = "Mail".to_string();
+        let mut dock = seeded(vec![start(), app_item.clone()]);
+        dock.start_launch_bounce(
+            app_item.key(),
+            Some(r"C:\Apps\Mail.exe".to_string()),
+            "Mail".to_string(),
+        );
+        app_item.windows = vec![RunningWindowRef {
+            hwnd: 99,
+            title: "Inbox".to_string(),
+        }];
+        dock.reconcile(vec![start(), app_item]);
+        dock.finish_launch_bounce_if_key_running();
+        dock.slots[1].bounce = 0.0;
+        dock.last = Instant::now() - Duration::from_millis(16);
+        dock.tick();
+        assert!(!dock.has_launch_bounce());
+
+        dock.start_launch_bounce(
+            dock.items[1].key(),
+            Some(r"C:\Apps\Mail.exe".to_string()),
+            "Mail".to_string(),
+        );
+        dock.preferences.reduce_motion = true;
+        assert!(!dock.tick());
+        assert!(!dock.has_launch_bounce());
     }
 }

@@ -54,10 +54,13 @@ impl DockStyle {
     }
 
     /// Whether the main dock window should enable Windows 11 HostBackdrop blur.
-    /// Legacy `Pill` preserves the exact original `Glass`-only behavior.
+    /// `Pill` enables true blur on Glass, macOS light, and macOS dark presets.
     pub fn uses_backdrop(self, theme: ThemePreset) -> bool {
         match self {
-            DockStyle::Pill => theme == ThemePreset::Glass,
+            DockStyle::Pill => matches!(
+                theme,
+                ThemePreset::Glass | ThemePreset::Macos | ThemePreset::MacosDark
+            ),
             DockStyle::Hairline | DockStyle::Islands | DockStyle::Tiles => false,
             DockStyle::Shelf | DockStyle::Fluent => {
                 !matches!(theme, ThemePreset::Solid | ThemePreset::Contrast)
@@ -91,6 +94,7 @@ pub enum ThemePreset {
     Compact,
     Solid,
     Macos,
+    MacosDark,
     Contrast,
 }
 
@@ -146,11 +150,12 @@ pub const fn rgb8(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
 }
 
 impl ThemePreset {
-    pub const ALL: [ThemePreset; 5] = [
+    pub const ALL: [ThemePreset; 6] = [
         ThemePreset::Glass,
         ThemePreset::Compact,
         ThemePreset::Solid,
         ThemePreset::Macos,
+        ThemePreset::MacosDark,
         ThemePreset::Contrast,
     ];
 
@@ -160,6 +165,7 @@ impl ThemePreset {
             ThemePreset::Compact => "compact",
             ThemePreset::Solid => "solid",
             ThemePreset::Macos => "macos",
+            ThemePreset::MacosDark => "macos-dark",
             ThemePreset::Contrast => "contrast",
         }
     }
@@ -169,7 +175,8 @@ impl ThemePreset {
             ThemePreset::Glass => "暖瓷玻璃",
             ThemePreset::Compact => "紧凑",
             ThemePreset::Solid => "纯色",
-            ThemePreset::Macos => "macOS",
+            ThemePreset::Macos => "macOS 浅色",
+            ThemePreset::MacosDark => "macOS 深色",
             ThemePreset::Contrast => "高对比",
         }
     }
@@ -179,7 +186,8 @@ impl ThemePreset {
             "glass" | "default" | "warm-glass" => Some(ThemePreset::Glass),
             "compact" => Some(ThemePreset::Compact),
             "solid" => Some(ThemePreset::Solid),
-            "macos" | "mac" => Some(ThemePreset::Macos),
+            "macos" | "mac" | "macos-light" | "macos_light" => Some(ThemePreset::Macos),
+            "macos-dark" | "macos_dark" | "mac-dark" | "mac_dark" => Some(ThemePreset::MacosDark),
             "contrast" | "high-contrast" | "high_contrast" => Some(ThemePreset::Contrast),
             _ => None,
         }
@@ -221,14 +229,25 @@ impl ThemePreset {
                 pill_radius: 22.0,
             },
             ThemePreset::Macos => VisualTheme {
-                pill_rgb: (0.72, 0.74, 0.78),
-                pill_alpha: 0.70,
-                border_alpha: 0.46,
-                divider_alpha: 0.30,
-                dot_rgb: (0.04, 0.05, 0.07),
-                dot_alpha: 0.78,
-                control_rgb: (0.12, 0.14, 0.16),
-                divider_rgb: (0.12, 0.14, 0.16),
+                pill_rgb: rgb8(238, 241, 247),
+                pill_alpha: 0.44,
+                border_alpha: 0.62,
+                divider_alpha: 0.24,
+                dot_rgb: rgb8(28, 32, 38),
+                dot_alpha: 0.86,
+                control_rgb: rgb8(32, 36, 42),
+                divider_rgb: rgb8(32, 36, 42),
+                pill_radius: 22.0,
+            },
+            ThemePreset::MacosDark => VisualTheme {
+                pill_rgb: rgb8(28, 32, 40),
+                pill_alpha: 0.50,
+                border_alpha: 0.24,
+                divider_alpha: 0.22,
+                dot_rgb: rgb8(242, 246, 252),
+                dot_alpha: 0.90,
+                control_rgb: rgb8(236, 240, 248),
+                divider_rgb: (1.0, 1.0, 1.0),
                 pill_radius: 22.0,
             },
             ThemePreset::Contrast => VisualTheme {
@@ -249,11 +268,19 @@ impl ThemePreset {
         matches!(self, Self::Glass | Self::Macos)
     }
 
+    pub fn is_glassy(self) -> bool {
+        matches!(self, Self::Glass | Self::Macos | Self::MacosDark)
+    }
+
     pub fn dock_alpha(self, backdrop_enabled: bool) -> f32 {
-        if self == Self::Glass && !backdrop_enabled {
-            0.92
-        } else {
-            self.visual().pill_alpha
+        if backdrop_enabled {
+            return self.visual().pill_alpha;
+        }
+        match self {
+            Self::Glass => 0.92,
+            Self::Macos => 0.86,
+            Self::MacosDark => 0.88,
+            _ => self.visual().pill_alpha,
         }
     }
 
@@ -261,9 +288,15 @@ impl ThemePreset {
         let visual = self.visual();
         let light = self.is_light();
         SurfaceTheme {
-            backdrop: self == Self::Glass,
+            backdrop: self.is_glassy(),
             rgb: visual.pill_rgb,
-            alpha: if self == Self::Glass { 0.88 } else { 0.97 },
+            alpha: if self == Self::Glass {
+                0.88
+            } else if matches!(self, Self::Macos | Self::MacosDark) {
+                0.90
+            } else {
+                0.97
+            },
             text_rgb: if light {
                 rgb8(56, 54, 51)
             } else {
@@ -276,6 +309,8 @@ impl ThemePreset {
             },
             accent_rgb: if self == Self::Glass {
                 rgb8(104, 136, 121)
+            } else if self == Self::MacosDark {
+                rgb8(106, 178, 255)
             } else if light {
                 rgb8(52, 89, 116)
             } else {
@@ -341,6 +376,18 @@ impl ThemePreset {
                 badge_text_rgb: rgb8(28, 40, 52),
                 alert_text_rgb: (1.0, 1.0, 1.0),
             },
+            ThemePreset::MacosDark => AgentTheme {
+                capsule_rgb: rgb8(146, 192, 242),
+                capsule_alpha: 0.11,
+                capsule_border_alpha: 0.20,
+                shimmer_rgb: rgb8(196, 224, 255),
+                running_rgb: rgb8(94, 218, 162),
+                waiting_rgb: rgb8(255, 190, 58),
+                error_rgb: rgb8(255, 106, 102),
+                done_rgb: rgb8(108, 228, 180),
+                badge_text_rgb: rgb8(236, 242, 250),
+                alert_text_rgb: rgb8(24, 20, 14),
+            },
             ThemePreset::Compact | ThemePreset::Solid => AgentTheme {
                 capsule_rgb: rgb8(116, 232, 168),
                 capsule_alpha: 0.08,
@@ -379,6 +426,10 @@ mod tests {
         assert_eq!(ThemePreset::parse("COMPACT"), Some(ThemePreset::Compact));
         assert_eq!(ThemePreset::parse("solid"), Some(ThemePreset::Solid));
         assert_eq!(ThemePreset::parse("macos"), Some(ThemePreset::Macos));
+        assert_eq!(
+            ThemePreset::parse("MACOS-DARK"),
+            Some(ThemePreset::MacosDark)
+        );
         assert_eq!(ThemePreset::parse("contrast"), Some(ThemePreset::Contrast));
         assert_eq!(ThemePreset::parse("unknown"), None);
     }
@@ -398,7 +449,11 @@ mod tests {
         assert_eq!(glass.dock_alpha(true), 0.48);
         assert_eq!(glass.dock_alpha(false), 0.92);
         assert_eq!(glass.surface().alpha, 0.88);
-        for preset in ThemePreset::ALL.into_iter().filter(|p| *p != glass) {
+        assert_eq!(ThemePreset::Macos.dock_alpha(true), 0.44);
+        assert_eq!(ThemePreset::Macos.dock_alpha(false), 0.86);
+        assert_eq!(ThemePreset::MacosDark.dock_alpha(true), 0.50);
+        assert_eq!(ThemePreset::MacosDark.dock_alpha(false), 0.88);
+        for preset in ThemePreset::ALL.into_iter().filter(|p| !p.is_glassy()) {
             assert_eq!(preset.dock_alpha(false), preset.visual().pill_alpha);
         }
     }
@@ -452,12 +507,14 @@ mod tests {
     #[test]
     fn dock_style_backdrop_and_bottom_gap_policies_preserve_legacy_pill() {
         assert!(DockStyle::Pill.uses_backdrop(ThemePreset::Glass));
-        assert!(!DockStyle::Pill.uses_backdrop(ThemePreset::Macos));
+        assert!(DockStyle::Pill.uses_backdrop(ThemePreset::Macos));
+        assert!(DockStyle::Pill.uses_backdrop(ThemePreset::MacosDark));
         assert!(!DockStyle::Pill.uses_backdrop(ThemePreset::Compact));
         assert!(!DockStyle::Hairline.uses_backdrop(ThemePreset::Glass));
         assert!(!DockStyle::Islands.uses_backdrop(ThemePreset::Glass));
         assert!(!DockStyle::Tiles.uses_backdrop(ThemePreset::Glass));
         assert!(DockStyle::Shelf.uses_backdrop(ThemePreset::Macos));
+        assert!(DockStyle::Shelf.uses_backdrop(ThemePreset::MacosDark));
         assert!(DockStyle::Fluent.uses_backdrop(ThemePreset::Compact));
         assert!(!DockStyle::Fluent.uses_backdrop(ThemePreset::Contrast));
 

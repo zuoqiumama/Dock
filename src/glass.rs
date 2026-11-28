@@ -185,7 +185,7 @@ impl Glass {
     }
 }
 
-unsafe fn create_device(driver_type: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
+pub(crate) unsafe fn create_device(driver_type: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
     let mut device = None;
     D3D11CreateDevice(
         None,

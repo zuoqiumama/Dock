@@ -4,11 +4,24 @@
 
 ## 当前构建与测试基线
 
-- 2026-11-23，在 `main` 的 `ba91fbf` 上优化了程序抽屉打开、首屏图标呈现和应用名称换行。`build.cmd -Verify -Stage` 通过格式检查、严格 Clippy、**306/306 项 Rust 测试**与 release 编译（远端 `5b0b61a` 基线）；当前工作区合并了本地 ChatGPT 固定与启动改动，待更新最新构建与测试基线。
-- 远端发布基线 `FeatherDock.exe` 为 **1,440,768 bytes**（SHA-256 `27430F88D4C5A91574AE0EF089971178CB80B6F169FD763241647B836380D48F`）；本地工作区根目录 `FeatherDock.exe` 为之前发布的 **1,408,000 bytes**（SHA-256 `6E072D876D040320FB12CA31FD93FF9663DEE9519DDCBC9F3EDBAEE37929951A`），已核对 Medium 完整性标签。
+- 2026-11-28，在 `main` 的 `8239a5b` 工作区完成 Genie 侧边抗锯齿（56 梯形投影 + Direct2D WARP 像素回读验证）、`strip_projection` 退化宽度与 `DibSurface` 上限防护、全屏与重枚举防绕过修复，以及 `README.md` 精简与特性配图更新。使用 `stable-x86_64-pc-windows-gnu`（`rustc 1.100.0`）通过 `cargo fmt --all -- --check`、`cargo clippy --all-targets --locked -- -D warnings`、**327/327 项 Rust 测试**与 `--release --locked` 编译。
+- 最新暂存发布件 `outputs/pending/FeatherDock.exe` 为 **1,454,592 bytes**，SHA-256 为 `1440203770F5EDCD08ACA3B1E5131D62200E01D380A904016ED7E4B254687AF8`，已设置为 **Medium** 完整性标签。根目录 `FeatherDock.exe` 当前正由交互桌面实例（PID `6680` / `14400`，SHA-256 `3082BA8D...`）占用运行，未强杀并保持其继续运行。
 - DSH 适配器沿用此前 **11/11 项 Node 测试**的验证结果。
 
 ## 当前已验证能力与实现结论
+
+### 第一档：macOS 质感、废纸篓槽位与对齐 macOS 的应用动画
+
+- **`macOS` 真玻璃与深浅双色**（`src/theme.rs`、`src/settings.rs`、`src/render.rs`）：新增 `ThemePreset::MacosDark`（`macos-dark`），为 `ThemePreset::Macos` 与 `ThemePreset::MacosDark` 在 `Pill` 形态启用 Windows 11 `HostBackdrop` 真背景模糊与内外双发丝玻璃描边；`follow_system = true` 时在 macOS 预设下自动随系统切换浅/深色玻璃，`glass` 默认暖瓷玻璃与其余预设保持兼容。
+- **可选 Squircle 统一图标底板**（`src/settings.rs`、`src/preferences.rs`、`src/render.rs`）：新增 `uniform_icon_tiles` 设置（默认 `false`），开启后为应用/快捷方式/文件位图提供统一圆角方砖底衬与柔和投影。
+- **右侧原生废纸篓槽位**（`src/trash.rs`、`src/apps.rs`、`src/dock.rs`、`src/render.rs`、`src/main.rs`）：新增 `ItemRole::Trash` 与 `trash_enabled`（默认 `true`），使用 `SHQueryRecycleBinW` + `SHChangeNotifyRegister` 零轮询监听空/满状态并在矢量图标上区分空篓/满篓；支持左键打开废纸篓、右键「打开 / 清空废纸篓」以及拖放文件移入回收站（`FO_DELETE | FOF_ALLOWUNDO`）。
+- **macOS 对齐的冷启动弹跳、瞬间切回与真实窗口 Genie 最小化 / 还原**（`src/dock.rs`、`src/launch_anim.rs`、`src/windows_list.rs`、`src/main.rs`、`src/settings.rs`、`src/preferences.rs`）：
+  - **问题根因与参考**：旧版在冷启动时先向屏幕中心弹出占位磨砂假卡片（`ColdLaunchBloom`）又在真实窗口出现时弹出第二张卡片（`ColdLaunchSettle`），且后台窗口激活延迟 118ms 并伴随 `HWND_TOPMOST` Z 序跳变，最小化/还原则与 Windows 原生 DWM 动画直接碰撞闪烁。本次参考 Windhawk `macos-minimize-animation`（`ramensoftware/windhawk-mods` / `Potassiumuncher/MacOS-Animation-for-windows`）与 `SekiroKenjii/macos-genie`、`zzag/kwin-effects-yet-another-magic-lamp` 等开源实现，采用零进程注入的纯原生 Direct2D 方案重构。
+  - **冷启动弹跳与后台切回**：`Dock::frame()` 改用物理抛物线弹跳 `parabolic_bounce`（`4p(1-p)`），冷启动应用时 Dock 图标连续弹跳（含落底停顿 `0.14s`，上限 6 跳 / 6s）并在匹配窗口出现后完成当前空中跳跃平稳落回基线，不再闪烁假卡片；已打开的后台可见窗口改为零延迟直接激活，消除多余遮罩与 Z 序抖动。
+  - **真实窗口捕获与无闪烁 Genie 过渡**：点击前置单窗最小化或从最小化还原时先收起悬停预览，通过 `PrintWindow`（`PW_RENDERFULLCONTENT`）+ 屏幕 `BitBlt` 回退捕获真实窗口并按非最大化状态裁切抗锯齿圆角，存入 6 项有界 LRU `SnapshotCache`；在无所有者（`HWND::default()`）且紧贴 Dock 下方的共享 GPU DirectComposition + Direct2D 透明覆盖层上将窗口快照投影到 56 个共享边界的梯形，构成 S 型 Genie 动画（缓存未命中时回退渲染圆角主题窗口卡）。使用 `DwmFlush()` 同步首帧/末帧与短暂 `SETTLE_DURATION`（64ms）交接掩蔽，并在 `ShowWindow` 交接窗口期使用作用域内 RAII `DWMWA_TRANSITIONS_FORCEDISABLED` 与无广播/无写盘内存态 `SPI_SETANIMATION` 抑制原生系统动画碰撞；`force_foreground` 仅在 `SetForegroundWindow` 失败时才走置顶回落，`restore_behind_overlay` 不再把窗口提到覆盖层上方。
+- **回归证据**：327 项测试全部通过，覆盖 `parabolic_bounce` 抛物线对称峰值、多跳冷启动弹跳与匹配后平稳落地、`reconcile` 期间弹跳保持与 `reduce_motion` 取消、Genie 首尾边界精确收敛、S 型漏斗单调收窄、`strip_projection` 退化宽度有限性与梯形四角精确投影、上方图标回落、Genie/Settle 不透明度曲线、`PrintWindow` 阴影边框裁切与全黑检测、GDI 零 Alpha 修正与圆角抗锯齿以及 `rcNormalPosition` 工作区与 7px 边框缩进。实际桌面视觉与无闪烁观感待在交互桌面切换最新版复测确认。
+- **侧边锯齿**：旧版按每条水平带的中点计算一个宽度，窗口收窄时侧边形成台阶；新版通过 `genie_edges` 与 `strip_projection` 将截图投影到 56 个共享边界梯形。使用 Direct2D WARP 离屏绘制，窗口为 1000 × 700 像素，变形进度 45%，不透明度 50%。同一段 350 条扫描线中，旧版侧边相邻行最大横移 17 像素，新版不超过 2 像素，内部接缝行数为 0，横纵渐变采样通过检查。
+- **间歇性直接显示**：固定项和运行项在点击时临时重新枚举到窗口，旧路径直接调用原生切换。两个入口现复用常规动画分派，并在点击时读取当前前台全屏状态。冷启动播放图标弹跳，未最小化的后台窗口直接切回，最小化或还原使用 Genie。新增测试检查重新枚举后的调用路径和全屏判断入口。用户遇到的那一次点击尚无交互桌面记录。
 
 ### ChatGPT 固定与启动
 

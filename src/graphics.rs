@@ -378,7 +378,8 @@ impl Gpu {
             | ItemRole::Control
             | ItemRole::Drawer
             | ItemRole::SystemTray
-            | ItemRole::Overflow => None,
+            | ItemRole::Overflow
+            | ItemRole::Trash => None,
             // Running window: its app exe's helper-extracted icon, else the window's
             // window-class icon (owned by the app — don't free).
             ItemRole::Running => {
@@ -541,6 +542,10 @@ impl Gpu {
         }
 
         ICON_PIPELINE.with(|pipeline| !pipeline.borrow().pending_decode.is_empty())
+    }
+
+    pub fn icon_bitmap(&self, index: usize) -> Option<ID2D1Bitmap1> {
+        self.icons.get(index).and_then(|o| o.clone())
     }
 
     /// Drop the icon bitmaps at the given (ascending) indices, to stay in lockstep

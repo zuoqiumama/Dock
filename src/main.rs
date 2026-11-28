@@ -32,6 +32,7 @@ mod geometry;
 mod glass;
 mod graphics;
 mod icons;
+mod launch_anim;
 mod menu_style;
 mod native_tray;
 mod panel_chrome;
@@ -44,6 +45,7 @@ mod single_instance;
 mod sysctl;
 mod taskbar;
 mod theme;
+mod trash;
 mod tray;
 mod watchdog;
 mod window_preview;
@@ -114,8 +116,8 @@ fn animation_message_batch_has_capacity(dispatched: usize) -> bool {
     dispatched < ANIMATION_MESSAGE_BUDGET
 }
 
-fn animation_sources_active(dock: bool, drawer: bool, control: bool) -> bool {
-    dock || drawer || control
+fn animation_sources_active(dock: bool, drawer: bool, control: bool, launch: bool) -> bool {
+    dock || drawer || control || launch
 }
 
 fn settled_region_should_stay_full(cursor_over_dock: bool) -> bool {
@@ -137,6 +139,8 @@ const ID_PIN_REMOVE: usize = 2103;
 const ID_AGENT_ACTIVATE: usize = 2201;
 const ID_AGENT_ACK_ALL: usize = 2202;
 const ID_AGENT_CLEAR_DONE: usize = 2203;
+const ID_TRASH_OPEN: usize = 2301;
+const ID_TRASH_EMPTY: usize = 2302;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct WatchdogPlan {
@@ -204,6 +208,7 @@ struct App {
     manual_keep_awake: bool,
     keep_awake_guard: sysctl::ExecutionStateGuard,
     wheel_audio: Option<sysctl::AudioControl>,
+    _trash_watcher: Option<trash::TrashWatcher>,
 }
 
 struct AppGuard(*mut App);
@@ -477,6 +482,9 @@ fn compose_items_with_pinned(
             }
         }
         items.extend([apps::system_tray_item(), apps::control_item()]);
+        if settings.trash_enabled {
+            items.push(apps::trash_item());
+        }
         return items;
     }
 
@@ -581,6 +589,9 @@ fn compose_items_with_pinned(
         items.extend(agent_unpinned);
     }
     items.extend([apps::system_tray_item(), apps::control_item()]);
+    if settings.trash_enabled {
+        items.push(apps::trash_item());
+    }
     items
 }
 
@@ -1437,6 +1448,7 @@ unsafe fn recover_gpu(hwnd: HWND, app: &mut App) -> Result<()> {
     drawer::shutdown();
     control_center::shutdown();
     agent_popup::shutdown();
+    launch_anim::shutdown();
     hide_running_preview(app);
     drawer::invalidate_icon_cache();
     app.gpu.release_window_target();
@@ -1774,6 +1786,12 @@ fn run() -> Result<()> {
         );
         dock.preferences = dock_settings.layout;
         dock.style = dock_settings.dock_style;
+        dock.uniform_icon_tiles = dock_settings.uniform_icon_tiles;
+        dock.trash_count = if dock_settings.trash_enabled {
+            trash::query().item_count
+        } else {
+            0
+        };
         dock.foreground = Some(GetForegroundWindow().0 as isize);
         gpu.load_icons(&dock.items, dpi);
         let titles = window_titles(&running);
@@ -1781,6 +1799,7 @@ fn run() -> Result<()> {
         let tray = Tray::new(hwnd);
         // Track open windows event-driven (no polling) so the right zone stays live.
         let hooks = windows_list::install_hooks(hwnd);
+        let trash_watcher = trash::TrashWatcher::register(hwnd);
         let agent_watcher = agent_state::SessionDirWatcher::start(hwnd, initial_snapshot);
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let fullscreen_active = windows_list::is_fullscreen_present(monitor);
@@ -1834,6 +1853,7 @@ fn run() -> Result<()> {
             manual_keep_awake: false,
             keep_awake_guard: sysctl::ExecutionStateGuard::default(),
             wheel_audio: None,
+            _trash_watcher: trash_watcher,
         }));
         let _app_guard = AppGuard(app_ptr);
         // Ease toward the resting state: resident at the bottom by default, or
@@ -1917,6 +1937,7 @@ fn run() -> Result<()> {
                 // display refresh instead of serially blocking the UI thread.
                 let drawer_moving = drawer::animate_frame();
                 let control_moving = control_center::animate_frame();
+                let launch_moving = launch_anim::animate_frame();
                 if let Err(render_error) = (*app_ptr).gpu.render(&(*app_ptr).dock) {
                     recover_gpu(hwnd, &mut *app_ptr).map_err(|recovery_error| {
                         Error::new(
@@ -1931,7 +1952,7 @@ fn run() -> Result<()> {
                 // frame. Once all easing settles, stop presenting duplicate frames even
                 // when the pointer is resting over the Dock. Background icon extraction
                 // wakes this loop only when a result is ready; queued decodes stay bounded.
-                if !animation_sources_active(moving, drawer_moving, control_moving)
+                if !animation_sources_active(moving, drawer_moving, control_moving, launch_moving)
                     && !icons_loading
                 {
                     // Exit animations are done — reclaim the width we held for the
@@ -1998,6 +2019,7 @@ unsafe fn cleanup(app_ptr: *mut App) {
         drawer::shutdown();
         control_center::shutdown();
         agent_popup::shutdown();
+        launch_anim::shutdown();
         hide_running_preview(&mut *app_ptr);
         (*app_ptr).agent_pids.clear();
         (*app_ptr).keep_awake_guard.set_active(false);
@@ -2653,6 +2675,203 @@ unsafe fn run_tray_menu(hwnd: HWND, app: &mut App, source: tray::MenuSource) {
         }
         _ => {}
     }
+}
+
+unsafe fn show_trash_menu(owner: HWND, app: &mut App) {
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    append_item(menu, ID_TRASH_OPEN, "打开废纸篓");
+    let empty_label: Vec<u16> = "清空废纸篓"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let flags = MF_STRING
+        | if app.dock.trash_count > 0 {
+            MENU_ITEM_FLAGS(0)
+        } else {
+            MF_GRAYED
+        };
+    let _ = AppendMenuW(menu, flags, ID_TRASH_EMPTY, PCWSTR(empty_label.as_ptr()));
+    let _ = SetForegroundWindow(owner);
+    let menu_style = menu_style::style(menu, app.dock.theme, owner);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+        pt.x,
+        pt.y,
+        0,
+        owner,
+        None,
+    );
+    drop(menu_style);
+    let _ = DestroyMenu(menu);
+    match cmd.0 as usize {
+        ID_TRASH_OPEN => {
+            if let Err(error) = trash::open() {
+                show_error(owner, "打开废纸篓失败", error);
+            }
+        }
+        ID_TRASH_EMPTY => {
+            let _ = trash::empty(owner);
+            let next = trash::query().item_count;
+            if app.dock.trash_count != next {
+                app.dock.trash_count = next;
+                app.animating = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Screen-space rectangle of dock item `i`'s current rendered icon tile.
+unsafe fn dock_icon_screen_rect(
+    hwnd: HWND,
+    app: &App,
+    i: usize,
+) -> Option<launch_anim::ScreenRect> {
+    let frame = app.dock.frame();
+    let icon = frame.icons.iter().find(|ic| ic.idx == i)?;
+    let mut wr = RECT::default();
+    GetWindowRect(hwnd, &mut wr).ok()?;
+    let base = app.dock.base_icon();
+    let size = (base * icon.scale * icon.presence).max(32.0 * app.dock.dpi);
+    let rise = (1.0 - icon.presence) * dock::ENTER_RISE * base;
+    let bottom = frame.baseline - icon.bounce_y + rise;
+    let left = wr.left + (icon.cx - size * 0.5).round() as i32;
+    let top = wr.top + (bottom - size).round() as i32;
+    Some(launch_anim::ScreenRect {
+        left,
+        top,
+        right: left + size.round() as i32,
+        bottom: top + size.round() as i32,
+    })
+}
+
+unsafe fn should_play_launch_animation(hwnd: HWND, app: &App) -> bool {
+    // A click can arrive before the queued WinEvent that records entry to or exit
+    // from fullscreen. Auto-hide and captioned maximization are layout decisions.
+    app.settings.launch_animation
+        && !app.settings.layout.reduce_motion
+        && !fullscreen_app_present(hwnd)
+}
+
+unsafe fn trigger_cold_launch_feedback(
+    hwnd: HWND,
+    app: &mut App,
+    index: usize,
+    path: Option<&str>,
+) {
+    if should_play_launch_animation(hwnd, app) {
+        if let Some(item) = app.dock.items.get(index) {
+            let key = item.key();
+            let label = item.label.clone();
+            app.dock
+                .start_launch_bounce(key, path.map(str::to_string), label);
+            app.animating = true;
+            return;
+        }
+    }
+    app.dock.bump(index);
+    app.animating = true;
+}
+
+unsafe fn animated_toggle_or_activate_item_windows(
+    hwnd: HWND,
+    app: &mut App,
+    index: usize,
+) -> bool {
+    let Some(item) = app.dock.items.get(index).cloned() else {
+        return false;
+    };
+    if !should_play_launch_animation(hwnd, app) {
+        return toggle_or_activate_item_windows(&item);
+    }
+    let Some(icon_rect) = dock_icon_screen_rect(hwnd, app, index) else {
+        return toggle_or_activate_item_windows(&item);
+    };
+    let icon = app.gpu.icon_bitmap(index);
+    let single_target = if item.windows.len() == 1 {
+        Some(item.windows[0].hwnd)
+    } else if item.windows.is_empty() {
+        item.hwnd
+    } else {
+        None
+    };
+    if let Some(raw) = single_target {
+        let target = HWND(raw as *mut core::ffi::c_void);
+        if IsWindow(target).as_bool() {
+            let is_iconic = IsIconic(target).as_bool();
+            let is_fg = windows_list::window_is_foreground_target(target, GetForegroundWindow());
+            match windows_list::single_window_click_action(is_iconic, is_fg) {
+                windows_list::SingleWindowClickAction::Minimize => {
+                    hide_running_preview(app);
+                    if launch_anim::start_minimize_to_dock(
+                        hwnd,
+                        raw,
+                        icon_rect,
+                        icon,
+                        app.dock.theme,
+                        app.dock.dpi,
+                    ) {
+                        app.animating = true;
+                        return true;
+                    }
+                    return windows_list::toggle_single_window(raw);
+                }
+                windows_list::SingleWindowClickAction::Restore => {
+                    hide_running_preview(app);
+                    if launch_anim::start_restore_from_dock(
+                        hwnd,
+                        raw,
+                        icon_rect,
+                        icon,
+                        app.dock.theme,
+                        app.dock.dpi,
+                    ) {
+                        app.animating = true;
+                        return true;
+                    }
+                    return windows_list::toggle_single_window(raw);
+                }
+                windows_list::SingleWindowClickAction::Focus => {
+                    // Already-open background window: focus immediately without an overlay
+                    // card, matching macOS zero-delay activation.
+                    return windows_list::activate_from_dock(raw);
+                }
+            }
+        }
+    }
+    let foreground = GetForegroundWindow();
+    let foreground = (!foreground.is_invalid()).then_some(foreground.0 as isize);
+    let foreground_owned =
+        foreground.is_some_and(|raw| foreground_window_belongs_to_item(&item, raw));
+    for raw in activation_order_with_foreground_owned(&item, foreground, foreground_owned) {
+        let target = HWND(raw as *mut core::ffi::c_void);
+        if !IsWindow(target).as_bool() {
+            continue;
+        }
+        if IsIconic(target).as_bool() {
+            hide_running_preview(app);
+            if launch_anim::start_restore_from_dock(
+                hwnd,
+                raw,
+                icon_rect,
+                icon.clone(),
+                app.dock.theme,
+                app.dock.dpi,
+            ) {
+                app.animating = true;
+                return true;
+            }
+        }
+        if windows_list::activate_from_dock(raw) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Screen-space anchor (center-x, top-y) just above dock item `i`'s icon, used to
@@ -3312,26 +3531,27 @@ unsafe fn execute_agent_click_for_item(
     match agent_state::select_agent_click_action(&summary) {
         agent_state::AgentClickAction::JumpSession(session_idx) => {
             if let Some(session) = summary.sessions.get(session_idx) {
-                if index.is_some()
-                    && item.windows.len() == 1
-                    && !matches!(
-                        summary.aggregate_state,
-                        agent_state::AgentState::Waiting | agent_state::AgentState::Done
-                    )
-                {
+                if let Some(i) = index.filter(|_| {
+                    item.windows.len() == 1
+                        && !matches!(
+                            summary.aggregate_state,
+                            agent_state::AgentState::Waiting | agent_state::AgentState::Done
+                        )
+                }) {
                     let single_hwnd = HWND(item.windows[0].hwnd as *mut core::ffi::c_void);
-                    let toggle_eligible = IsIconic(single_hwnd).as_bool()
+                    let is_iconic = IsIconic(single_hwnd).as_bool();
+                    let toggle_eligible = is_iconic
                         || windows_list::window_is_foreground_target(
                             single_hwnd,
                             GetForegroundWindow(),
                         );
-                    if toggle_eligible && windows_list::toggle_single_window(item.windows[0].hwnd) {
+                    if toggle_eligible {
                         hide_running_preview(app);
-                        if let Some(i) = index {
+                        if animated_toggle_or_activate_item_windows(hwnd, app, i) {
                             app.dock.bump(i);
                             app.animating = true;
+                            return;
                         }
-                        return;
                     }
                 }
                 hide_running_preview(app);
@@ -3395,8 +3615,8 @@ unsafe fn execute_agent_click_for_item(
         agent_state::AgentClickAction::FocusOrLaunch => {
             let cleared = app.agent_registry.mark_agent_read(&agent_id);
             hide_running_preview(app);
-            let toggled_or_focused = if index.is_some() {
-                toggle_or_activate_item_windows(item)
+            let toggled_or_focused = if let Some(i) = index {
+                animated_toggle_or_activate_item_windows(hwnd, app, i)
             } else {
                 activate_item_windows(item)
             };
@@ -3414,8 +3634,7 @@ unsafe fn execute_agent_click_for_item(
                 match open_content(path) {
                     Ok(()) => {
                         if let Some(i) = index {
-                            app.dock.bump(i);
-                            app.animating = true;
+                            trigger_cold_launch_feedback(hwnd, app, i, Some(path));
                         }
                     }
                     Err(error) => show_error(hwnd, "打开内容失败", error),
@@ -3562,14 +3781,7 @@ unsafe fn activate_live_pinned_window(owner: HWND, app: &mut App, index: usize) 
     };
 
     apps::attach_running(&mut app.dock.items[index], &group);
-    record_window_state(app, &running);
-    if toggle_or_activate_item_windows(&app.dock.items[index]) {
-        hide_running_preview(app);
-    } else {
-        show_running_preview(owner, app, index);
-    }
-    app.dock.bump(index);
-    app.animating = true;
+    click_rediscovered_window(owner, app, index, &running);
     true
 }
 
@@ -3594,15 +3806,24 @@ unsafe fn activate_live_running_window(owner: HWND, app: &mut App, index: usize)
     let prev_agent = app.dock.items[index].agent.clone();
     app.dock.items[index] = apps::running_item(&group);
     app.dock.items[index].agent = prev_agent;
-    record_window_state(app, &running);
-    if toggle_or_activate_item_windows(&app.dock.items[index]) {
+    click_rediscovered_window(owner, app, index, &running);
+    true
+}
+
+unsafe fn click_rediscovered_window(
+    owner: HWND,
+    app: &mut App,
+    index: usize,
+    running: &[windows_list::RunningWindow],
+) {
+    record_window_state(app, running);
+    if animated_toggle_or_activate_item_windows(owner, app, index) {
         hide_running_preview(app);
     } else {
         show_running_preview(owner, app, index);
     }
     app.dock.bump(index);
     app.animating = true;
-    true
 }
 
 unsafe fn dock_overlapped(app: &App) -> bool {
@@ -4111,10 +4332,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 GetKeyState(VK_SHIFT.0 as i32) < 0,
                                 path.is_some(),
                             ) {
-                                if let Err(error) = open_content(path.as_deref().unwrap()) {
-                                    show_error(hwnd, "打开新窗口失败", error);
+                                match open_content(path.as_deref().unwrap()) {
+                                    Ok(()) => {
+                                        trigger_cold_launch_feedback(hwnd, app, i, path.as_deref())
+                                    }
+                                    Err(error) => show_error(hwnd, "打开新窗口失败", error),
                                 }
-                            } else if toggle_or_activate_item_windows(&app.dock.items[i]) {
+                            } else if animated_toggle_or_activate_item_windows(hwnd, app, i) {
                                 hide_running_preview(app);
                                 app.dock.bump(i);
                                 app.animating = true;
@@ -4144,13 +4368,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 if let Some(path) = path {
                                     match open_content(&path) {
                                         Ok(()) => {
-                                            app.dock.bump(i);
-                                            app.animating = true;
+                                            trigger_cold_launch_feedback(hwnd, app, i, Some(&path))
                                         }
                                         Err(error) => show_error(hwnd, "打开新窗口失败", error),
                                     }
                                 }
-                            } else if toggle_or_activate_item_windows(&app.dock.items[i]) {
+                            } else if animated_toggle_or_activate_item_windows(hwnd, app, i) {
                                 hide_running_preview(app);
                                 app.dock.bump(i);
                                 app.animating = true;
@@ -4164,8 +4387,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 } else {
                                     match open_content(&path) {
                                         Ok(()) => {
-                                            app.dock.bump(i);
-                                            app.animating = true;
+                                            trigger_cold_launch_feedback(hwnd, app, i, Some(&path))
                                         }
                                         Err(error) => show_error(hwnd, "打开内容失败", error),
                                     }
@@ -4191,6 +4413,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             app.dock.bump(i);
                             app.animating = true;
                         }
+                        dock::ItemRole::Trash => match trash::open() {
+                            Ok(()) => {
+                                app.dock.bump(i);
+                                app.animating = true;
+                            }
+                            Err(error) => show_error(hwnd, "打开废纸篓失败", error),
+                        },
                         dock::ItemRole::Overflow => show_overflow(hwnd, app),
                         dock::ItemRole::Divider | dock::ItemRole::AgentDivider => {}
                     }
@@ -4227,8 +4456,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             if let Some(path) = path {
                                 match open_content(&path) {
                                     Ok(()) => {
-                                        app.dock.bump(i);
-                                        app.animating = true;
+                                        trigger_cold_launch_feedback(hwnd, app, i, Some(&path))
                                     }
                                     Err(error) => show_error(hwnd, "打开新窗口失败", error),
                                 }
@@ -4306,6 +4534,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         // Keep settings reachable directly from the dock even
                         // when Explorer has put its notification icon in overflow.
                         dock::ItemRole::Control => settings_window::open(hwnd),
+                        dock::ItemRole::Trash => show_trash_menu(hwnd, app),
                         dock::ItemRole::Drawer | dock::ItemRole::SystemTray => {}
                         dock::ItemRole::Overflow => show_overflow(hwnd, app),
                         dock::ItemRole::Divider | dock::ItemRole::AgentDivider => {}
@@ -4357,15 +4586,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
                 let mut point = POINT::default();
                 let _ = DragQueryPoint(hdrop, &mut point);
-                let target = app
-                    .dock
-                    .hit_test(point.x as f32, point.y as f32)
+                let hit_index = app.dock.hit_test(point.x as f32, point.y as f32);
+                let dropped_on_trash = hit_index
+                    .and_then(|i| app.dock.items.get(i))
+                    .is_some_and(|i| i.role == dock::ItemRole::Trash);
+                let target = hit_index
                     .and_then(|i| app.dock.items.get(i))
                     .filter(|i| {
                         matches!(
                             i.kind,
                             content::ContentKind::Application | content::ContentKind::Shortcut
-                        )
+                        ) && i.role != dock::ItemRole::Trash
                     })
                     .cloned();
                 let count = DragQueryFileW(hdrop, u32::MAX, None);
@@ -4382,6 +4613,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     }
                 }
                 DragFinish(hdrop);
+                if dropped_on_trash {
+                    if trash::recycle_paths(hwnd, &paths) {
+                        app.dock.trash_count = trash::query().item_count;
+                        if let Some(idx) = hit_index {
+                            app.dock.bump(idx);
+                        }
+                        app.animating = true;
+                    }
+                    return LRESULT(0);
+                }
                 if let Some(target) = target.filter(|i| i.path.is_some()) {
                     if handle_drop_on_app(hwnd, app, &target, &paths) {
                         return LRESULT(0);
@@ -4392,11 +4633,45 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
+            trash::WM_TRASH_CHANGED => {
+                if app.settings.trash_enabled {
+                    let next = trash::query().item_count;
+                    if app.dock.trash_count != next {
+                        app.dock.trash_count = next;
+                        app.animating = true;
+                    }
+                }
+                LRESULT(0)
+            }
             windows_list::WM_WINDOWS_CHANGED => {
                 let foreground = Some(GetForegroundWindow().0 as isize);
-                if app.dock.foreground != foreground {
+                let fg_changed = app.dock.foreground != foreground;
+                if fg_changed {
                     app.dock.foreground = foreground;
                     app.animating = true;
+                }
+                if fg_changed
+                    && app.dock.has_launch_bounce()
+                    && should_play_launch_animation(hwnd, app)
+                {
+                    if let Some(fg_raw) = foreground.filter(|&h| h != 0) {
+                        let fg_hwnd = HWND(fg_raw as *mut core::ffi::c_void);
+                        let exe = windows_list::process_exe_path_for_window(fg_raw);
+                        let title_len = GetWindowTextLengthW(fg_hwnd);
+                        let title = if title_len > 0 {
+                            let mut buf = vec![0u16; title_len as usize + 1];
+                            let n = GetWindowTextW(fg_hwnd, &mut buf);
+                            String::from_utf16_lossy(&buf[..n as usize])
+                        } else {
+                            String::new()
+                        };
+                        if app
+                            .dock
+                            .finish_launch_bounce_if_matches(exe.as_deref(), &title)
+                        {
+                            app.animating = true;
+                        }
+                    }
                 }
                 let fg_agents = foreground_agents_for(foreground, &app.dock.items);
                 let fg_cleared_agent = app
@@ -4429,6 +4704,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     };
                     app.dock.reveal_target = target;
                     app.animating = true;
+                }
+                if fullscreen {
+                    launch_anim::cancel_for_fullscreen();
+                    app.dock.cancel_launch_bounce();
                 }
                 if fullscreen_suppressed(app) && app.dock.reveal <= 0.01 {
                     set_window_hidden(hwnd, app, true);
@@ -4470,6 +4749,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_TIMER if wparam.0 == TIMER_WINDOWS => {
                 let _ = KillTimer(hwnd, TIMER_WINDOWS);
+                launch_anim::prune_closed_snapshots();
                 let running = windows_list::enumerate_sorted();
                 let live_hwnds: std::collections::HashSet<isize> =
                     running.iter().map(|w| w.hwnd).collect();
@@ -4487,6 +4767,21 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         .is_some()
                 });
                 let topology = running_sig(&running);
+                if app.dock.has_launch_bounce() && should_play_launch_animation(hwnd, app) {
+                    let old_hwnds: std::collections::HashSet<isize> =
+                        app.running_sig.iter().map(|s| s.hwnd).collect();
+                    for window in &running {
+                        if !old_hwnds.contains(&window.hwnd)
+                            && app.dock.finish_launch_bounce_if_matches(
+                                window.exe_path.as_deref(),
+                                &window.title,
+                            )
+                        {
+                            app.animating = true;
+                            break;
+                        }
+                    }
+                }
                 let titles = window_titles(&running);
                 let matches = title_group_matches_with_overflow(
                     &app.dock.items,
@@ -4510,6 +4805,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         should_preserve_window_preview_on_reload(hwnd),
                     ) {
                         show_error(hwnd, "刷新窗口列表失败", error);
+                    } else {
+                        app.dock.finish_launch_bounce_if_key_running();
                     }
                 } else if titles != app.window_titles {
                     app.window_titles = titles;
@@ -4636,6 +4933,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 app.dock.theme = app.settings.effective_theme();
                 app.dock.style = app.settings.dock_style;
                 app.dock.preferences = app.settings.layout;
+                app.dock.uniform_icon_tiles = app.settings.uniform_icon_tiles;
+                if app.settings.trash_enabled {
+                    app.dock.trash_count = trash::query().item_count;
+                }
+                if !app.settings.launch_animation || app.settings.layout.reduce_motion {
+                    launch_anim::cancel_and_flush();
+                    app.dock.cancel_launch_bounce();
+                }
                 sync_keep_awake(app);
                 let glow_changed = sync_edge_glow(app);
                 if previous_theme != app.dock.theme || previous_style != app.dock.style {
@@ -4719,6 +5024,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 app.dock.theme = app.settings.effective_theme();
                 app.dock.style = app.settings.dock_style;
                 app.dock.preferences = app.settings.layout;
+                app.dock.uniform_icon_tiles = app.settings.uniform_icon_tiles;
+                if app.settings.trash_enabled {
+                    app.dock.trash_count = trash::query().item_count;
+                }
+                if !app.settings.launch_animation || app.settings.layout.reduce_motion {
+                    launch_anim::cancel_and_flush();
+                    app.dock.cancel_launch_bounce();
+                }
                 if let Err(error) = reload_app(hwnd, app) {
                     show_error(hwnd, "刷新常驻应用失败", error);
                 }
@@ -4849,10 +5162,11 @@ mod tests {
 
     #[test]
     fn popup_animation_keeps_shared_frame_loop_alive() {
-        assert!(!animation_sources_active(false, false, false));
-        assert!(animation_sources_active(true, false, false));
-        assert!(animation_sources_active(false, true, false));
-        assert!(animation_sources_active(false, false, true));
+        assert!(!animation_sources_active(false, false, false, false));
+        assert!(animation_sources_active(true, false, false, false));
+        assert!(animation_sources_active(false, true, false, false));
+        assert!(animation_sources_active(false, false, true, false));
+        assert!(animation_sources_active(false, false, false, true));
     }
 
     #[test]
@@ -4866,6 +5180,32 @@ mod tests {
 
         assert!(frame_loop.contains("drawer::animate_frame()"));
         assert!(frame_loop.contains("control_center::animate_frame()"));
+        assert!(frame_loop.contains("launch_anim::animate_frame()"));
+    }
+
+    #[test]
+    fn rediscovered_windows_use_the_same_click_animation_and_live_fullscreen_check() {
+        let source = include_str!("main.rs");
+        let body = |name| {
+            source
+                .split_once(name)
+                .unwrap()
+                .1
+                .split_once("\n}")
+                .unwrap()
+                .0
+        };
+        for lookup in [
+            "unsafe fn activate_live_pinned_window(",
+            "unsafe fn activate_live_running_window(",
+        ] {
+            assert!(body(lookup).contains("click_rediscovered_window(owner, app, index, &running)"));
+        }
+        assert!(body("unsafe fn click_rediscovered_window(")
+            .contains("animated_toggle_or_activate_item_windows(owner, app, index)"));
+        let guard = body("unsafe fn should_play_launch_animation(");
+        assert!(guard.contains("!fullscreen_app_present(hwnd)"));
+        assert!(!guard.contains("fullscreen_suppressed(app)"));
     }
 
     #[test]
@@ -4924,9 +5264,10 @@ mod tests {
 
     #[test]
     fn system_tray_stays_next_to_control_when_apps_overflow() {
-        for agent_zone_enabled in [false, true] {
+        for (agent_zone_enabled, trash_enabled) in [(false, true), (true, true), (true, false)] {
             let settings = settings::Settings {
                 agent_zone_enabled,
+                trash_enabled,
                 ..Default::default()
             };
             let pinned = (0..20)
@@ -4941,11 +5282,19 @@ mod tests {
             let (visible, overflow) =
                 dock::limit_items(items, 500, 1.0, settings.layout, theme::ThemePreset::Glass);
             assert!(!overflow.is_empty());
-            let suffix: Vec<_> = visible[visible.len() - 3..]
-                .iter()
-                .map(|item| item.label.as_str())
-                .collect();
-            assert_eq!(suffix, ["更多应用", "系统托盘", "控制中心"]);
+            if trash_enabled {
+                let suffix: Vec<_> = visible[visible.len() - 4..]
+                    .iter()
+                    .map(|item| item.label.as_str())
+                    .collect();
+                assert_eq!(suffix, ["更多应用", "系统托盘", "控制中心", "废纸篓"]);
+            } else {
+                let suffix: Vec<_> = visible[visible.len() - 3..]
+                    .iter()
+                    .map(|item| item.label.as_str())
+                    .collect();
+                assert_eq!(suffix, ["更多应用", "系统托盘", "控制中心"]);
+            }
         }
     }
 
@@ -5105,6 +5454,7 @@ mod tests {
             agent_state::WM_AGENT_PROCESS_EXITED,
             agent_popup::WM_AGENT_POPUP_CLOSED,
             agent_popup::WM_AGENT_POPUP_ACTIVATED,
+            trash::WM_TRASH_CHANGED,
         ];
         let count = messages.len();
         messages.sort_unstable();

@@ -43,9 +43,10 @@ FeatherDock 是 Windows 10+ 的**超轻量原生任务栏 / Dock**，也是 Agen
 - Phase 2 第一批会话提醒管理：Waiting/Done「知道了」、Track B 会话「清除」、版本级已读和持久清除标记。
 - Agent 空闲历史时间窗（`agent_history_minutes` 默认 30 分钟，五档设置）与稳定状态文案（`running`/`question`/`error`/`done`/`idle`）。
 - Agent 注意力与快捷操作第一批：命令面板搜索 Track B 会话、空查询跨 Agent 待办队列与「处理下一个待办」、会话右键跳转/已知/清除/目录操作，以及 Agent 右键「全部已知」「清除已完成」。
+- 隐身态边缘微光（`Waiting > Error > Running`）、Track B Running 自动防休眠与控制中心切换、Control 按钮悬停滚轮调音量、中键启动新实例、DWM 预览缩略图中键关闭并原位刷新、左键点击前台单窗最小化/还原，以及会话卡 `[项目名]` 前缀。
 - DSH 原生生命周期适配器：独立 Host 插件直接订阅 `session/event`（含内部子 Agent 向顶层主会话聚合），真实 Running 已在本机实测；Antigravity/Codex 仍保留在待接入清单。
 
-「全部应用」「视觉文件夹面板」「完整 UIA provider」「每屏独立 Dock」「媒体控制」仍属于后续增量，不要误写为现有能力。
+「全部应用」「完整 UIA provider」「每屏独立 Dock」仍属于后续或暂不扩张项，不要误写为现有能力。
 
 ## 3. Agentic Dock 需求基线
 
@@ -139,17 +140,22 @@ Waiting > Error > Running > Done > Idle
 
 ## 4. 后续产品方向（已确认）
 
-核心收束为**超轻量原生任务栏 = 极克制的状态展示 + 零阻力快捷操作**。后续按以下两批推进，每次只取一小批，全线守住事件驱动、静止零轮询与按需展开：
+核心收束为**Windows 下超轻量原生仿 macOS 桌面美化 + 极克制的 Agent 状态与零阻力快捷操作**。全线守住事件驱动、静止零轮询、零进程注入、按需展开与全屏游戏免打扰，按以下三档分批推进：
 
-1. **第一批：Agent 状态可见与高频快捷操作。**
-   - **隐身态边缘微光**：当 Dock 因 `AutoHide` 或 `hide_on_maximized` 收起时，底部细条按 `Waiting > Error > Running` 优先级呈现静止柔和语义微光（全空闲隐形、不新增动画轮询）；全屏游戏期间严格完全隐藏。
-   - **Agent 运行时自动防休眠**：仅对 Track B 真实 `Running` 会话在状态变更时调用 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`（仅阻止系统睡眠断任务，允许正常息屏；Track A「仅识别窗口」绝不触发），全部结束后及程序退出时自动释放；控制中心提供开关（支持跟随 Agent 运行与手动保持唤醒）。
-   - **零负担微交互与会话卡打磨**：Control 按钮悬停滚轮直接调节系统主音量（按需初始化 Core Audio，短空闲释放）；Dock 图标中键启动新实例；DWM 窗口预览缩略图中键直接关闭窗口并原位刷新；左键点击当前前台单窗口最小化、再点还原；会话卡副标题在有 `cwd` 时固定带 `[项目名]` 前缀，且「知道了 / 清除」改为安全原位刷新不关卡片（仅跳转动作关闭卡片）。
-2. **第二批：系统隐形微状态与轻量任务栏补齐。**
-   - **隐形系统微提示与一键勿扰**：平时完全隐形，仅在发生时于 Control 按钮角落亮起极小状态点并在控制中心展示详情——麦克风/摄像头占用（`RegNotifyChangeKeyValue` 监听系统隐私注册表键）、未充电低电量（`WM_POWERBROADCAST`）、网络断开（`NotifyIpInterfaceChange`），全程零轮询；控制中心提供一键「勿扰」开关，静音 Agent 弹跳与边缘微光。
-   - **文件夹 Stack 轻增强与多屏跟随唤出**：文件夹 Stack 支持按最近修改时间倒序排序与条目右键「复制路径」（仍按需读取、零常驻开销）；`monitor = "cursor"` 支持 `AutoHide` 模式下在鼠标所在屏底边按需迁移并唤出唯一 Dock 窗口，不新增多屏 GPU 上下文。
+1. **第一档：Dock 本体 macOS 质感与原生动效。**
+   - **`macOS` 主题真玻璃与深浅双色**：`ThemePreset::Macos` 在 `Pill` 形态下开启 Windows 11 `HostBackdrop` 真背景模糊，新增深色 macOS 玻璃配色并在 `follow_system = true` 时自动适配系统浅/深色，保留 `glass` 默认暖瓷玻璃与其余预设兼容。
+   - **可选 Squircle 统一图标底板（`uniform_icon_tiles`）**：为应用/快捷方式/文件图标提供可选的 macOS 连续圆角方砖底衬与柔和投影，解决 Windows 图标形状不一的问题。
+   - **右侧独立「废纸篓 / 回收站」槽位（`trash_enabled`）**：位于 Dock 尾部控制区旁，通过 `SHQueryRecycleBinW` + Shell 通知切换空/满状态（零轮询），支持拖放文件移入回收站、左键打开回收站、右键「清空废纸篓」。
+   - **Dock 启动弹跳与 Genie 最小化 / 还原动画（`launch_animation`）**：冷启动应用时沿用 macOS 物理抛物线持续弹跳（窗口出现后平稳落回基线，不闪烁占位假卡片）；已打开的后台窗口直接瞬间激活；最小化或从最小化还原时，通过 `PrintWindow`（`PW_RENDERFULLCONTENT`）+ 屏幕 `BitBlt` 回退捕获真实窗口像素并带圆角缓存（有界 LRU 缓存），在紧贴 Dock 下方的无所有者 DirectComposition + Direct2D 透明覆盖层上，将截图投影到 56 个共享边界的梯形，形成连续的 S 型 Genie 轮廓，配合 `DwmFlush()` 与作用域内 `DWMWA_TRANSITIONS_FORCEDISABLED` / 内存态 `SPI_SETANIMATION` 静默交接消除原生窗口动画碰撞与闪烁；主条点击在使用已有窗口列表或临时重新枚举窗口时遵循相同动效，按点击时的前台全屏状态与 `reduce_motion` 决定是否播放，新点击立即取消当前过渡不阻塞交互，静止零占用。
+2. **第二档：顶部超轻量状态栏与控制中心补齐。**
+   - **顶部超轻量 macOS 风格状态栏**：可选开关，纯原生 WinEvent 驱动，不注入其他进程抓取应用菜单。左侧提供系统入口与当前前台应用名；中间可选 SMTC 媒体/Agent 状态胶囊；右侧展示输入法、网络、蓝牙、音量、电量与分钟边界时钟，点击下拉现有控制中心并直达原生托盘/搜索；支持可选 `AppBar` 工作区避让，全屏期间彻底隐藏。
+   - **控制中心高频补齐与隐形系统微提示**：新增屏幕亮度滑块（打开时按需探测）、SMTC 媒体播放卡片（事件驱动、无播放自动收起）、系统浅/深色一键切换、一键「勿扰」开关（静音弹跳与边缘微光），以及零轮询的麦克风/摄像头占用（`RegNotifyChangeKeyValue`）、未充电低电量（`WM_POWERBROADCAST`）与网络断开（`NotifyIpInterfaceChange`）微状态点。
+3. **第三档：核心面板 macOS 化升级与多屏补齐。**
+   - **Spotlight 玻璃化改版**：命令面板升级为居中大圆角 `HostBackdrop` 玻璃悬浮框（保留原生 `EDIT` 确保中文 IME 稳定），每行展示应用图标与分类标签，内建零 I/O 纯内存表达式计算器。
+   - **文件夹 Stack 视觉化网格弹层**：按需读取目录并异步加载缩略图，支持按最近修改时间倒序排序与条目右键「复制路径」。
+   - **程序抽屉可选全屏 Launchpad 模式** + **多屏鼠标跟随唤出（`monitor = "cursor"`）**（在 `AutoHide` 模式下按需迁移唯一 Dock 窗口，不新增多屏 GPU 上下文）。
 
-**明确暂不扩张**：独立项目工作区视图、材料/产物与集中审批流转、多套工作场景预设、重型命令台（前缀指令/计算器等 Launcher 化扩张）、每屏独立 Dock、四边布局、任意脚本插件、动态壁纸引擎、通用消息数/托盘镜像、完整聊天、复杂时间线/Token 大盘、自动跨 Agent 转发上下文和全盘索引。稍后提醒、键盘焦点导航、可恢复设置与视觉文件夹面板作为低优先级备选，仅在日常使用确有刚需时按单项评估。
+**明确不做**：动态壁纸引擎（用户已有本地动态壁纸软件）、进程注入改全局菜单栏或红绿灯标题栏、重型窗口管理器、独立项目工作区/审批流转/聊天客户端、每屏独立 Dock、四边布局、任意脚本插件、复杂时间线/Token 大盘与全盘索引。稍后提醒、完整键盘焦点导航与可恢复设置作为低优先级备选按需评估。
 
 ### 当前验证策略
 
@@ -171,6 +177,8 @@ Waiting > Error > Running > Done > Idle
 | `src/windows_list.rs` | WinEvent 窗口分组、激活、全屏/最大化判定 |
 | `src/taskbar.rs` / `src/watchdog.rs` | 任务栏策略与异常恢复；生命周期修改需同时检查 |
 | `src/native_tray.rs` | 按需在独立线程触发 Explorer 原生托盘面板；触发前复核前台与全屏状态 |
+| `src/trash.rs` | 原生废纸篓状态查询、`SHChangeNotifyRegister` 零轮询监听、拖放移入回收站与清空 |
+| `src/launch_anim.rs` | 无注入真实窗口截图（`PrintWindow` + `BitBlt` 回退）、LRU 快照缓存、共享 GPU Direct2D macOS Genie 最小化/还原过渡与 `DwmFlush()` 静默交接 |
 
 额外红线：
 

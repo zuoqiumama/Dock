@@ -486,6 +486,50 @@ pub unsafe fn activate_from_dock(raw: isize) -> bool {
     activate(raw)
 }
 
+pub unsafe fn minimize_window_reliable(raw: isize) -> bool {
+    let hwnd = hwnd_from(raw);
+    if !IsWindow(hwnd).as_bool() {
+        return false;
+    }
+    minimize_foreground(hwnd);
+    true
+}
+
+pub unsafe fn restore_behind_overlay(raw: isize, _overlay: HWND) -> bool {
+    let hwnd = hwnd_from(raw);
+    if !IsWindow(hwnd).as_bool() {
+        return false;
+    }
+    let foreground = GetForegroundWindow();
+    let our_thread = GetCurrentThreadId();
+    let foreground_thread = GetWindowThreadProcessId(foreground, None);
+    let target_thread = GetWindowThreadProcessId(hwnd, None);
+    let attached_foreground = foreground != hwnd
+        && foreground_thread != 0
+        && foreground_thread != our_thread
+        && AttachThreadInput(our_thread, foreground_thread, BOOL(1)).as_bool();
+    let attached_target = target_thread != 0
+        && target_thread != our_thread
+        && AttachThreadInput(our_thread, target_thread, BOOL(1)).as_bool();
+
+    let _ = ShowWindow(hwnd, SW_RESTORE);
+    if IsIconic(hwnd).as_bool() {
+        // WeGame's CEF top-level window can remain iconic after the usual
+        // restore APIs; this is the same fallback path shell taskbar switches use.
+        SwitchToThisWindow(hwnd, BOOL(1));
+    }
+    let _ = BringWindowToTop(hwnd);
+    let _ = SetForegroundWindow(hwnd);
+
+    if attached_target {
+        let _ = AttachThreadInput(our_thread, target_thread, BOOL(0));
+    }
+    if attached_foreground {
+        let _ = AttachThreadInput(our_thread, foreground_thread, BOOL(0));
+    }
+    IsWindow(hwnd).as_bool()
+}
+
 unsafe fn minimize_foreground(hwnd: HWND) {
     let _ = ShowWindow(hwnd, SW_MINIMIZE);
     if needs_syscommand_minimize_fallback(IsIconic(hwnd).as_bool()) {
@@ -509,10 +553,14 @@ unsafe fn force_foreground(hwnd: HWND, restore: bool) -> bool {
     let attached_target = target_thread != 0
         && target_thread != our_thread
         && AttachThreadInput(our_thread, target_thread, BOOL(1)).as_bool();
-    let _ = ShowWindow(hwnd, if restore { SW_RESTORE } else { SW_SHOW });
+    if restore {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    } else if !IsWindowVisible(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
     let _ = BringWindowToTop(hwnd);
-    let _ = SetForegroundWindow(hwnd);
-    if GetForegroundWindow() != hwnd {
+    let fg_ok = SetForegroundWindow(hwnd).as_bool();
+    if !fg_ok && GetForegroundWindow() != hwnd {
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         let _ = SetForegroundWindow(hwnd);

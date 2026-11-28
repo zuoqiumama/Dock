@@ -276,7 +276,7 @@ fn mix_rgb(a: (f32, f32, f32), b: (f32, f32, f32), t: f32) -> (f32, f32, f32) {
 fn container_alpha(dock: &Dock, backdrop_enabled: bool) -> f32 {
     match dock.style {
         DockStyle::Pill => {
-            if dock.theme == ThemePreset::Glass && backdrop_enabled {
+            if dock.theme.is_glassy() && backdrop_enabled {
                 dock.preferences.opacity as f32 / 100.0
             } else {
                 dock.theme.dock_alpha(backdrop_enabled)
@@ -286,7 +286,7 @@ fn container_alpha(dock: &Dock, backdrop_enabled: bool) -> f32 {
         DockStyle::Islands => {
             if dock.theme == ThemePreset::Glass {
                 (dock.preferences.opacity as f32 / 100.0).max(0.68)
-            } else if dock.theme == ThemePreset::Macos {
+            } else if matches!(dock.theme, ThemePreset::Macos | ThemePreset::MacosDark) {
                 0.76
             } else {
                 dock.theme.dock_alpha(false)
@@ -298,7 +298,8 @@ fn container_alpha(dock: &Dock, backdrop_enabled: bool) -> f32 {
             } else {
                 match dock.theme {
                     ThemePreset::Glass => (dock.preferences.opacity as f32 / 100.0).max(0.46),
-                    ThemePreset::Macos => 0.68,
+                    ThemePreset::Macos => 0.54,
+                    ThemePreset::MacosDark => 0.62,
                     ThemePreset::Compact => 0.84,
                     ThemePreset::Solid | ThemePreset::Contrast => 1.0,
                 }
@@ -306,7 +307,7 @@ fn container_alpha(dock: &Dock, backdrop_enabled: bool) -> f32 {
         }
         DockStyle::Tiles => match dock.theme {
             ThemePreset::Glass => (dock.preferences.opacity as f32 / 100.0).max(0.74),
-            ThemePreset::Macos => 0.80,
+            ThemePreset::Macos | ThemePreset::MacosDark => 0.80,
             ThemePreset::Compact => 0.90,
             ThemePreset::Solid | ThemePreset::Contrast => 1.0,
         },
@@ -316,7 +317,8 @@ fn container_alpha(dock: &Dock, backdrop_enabled: bool) -> f32 {
             } else {
                 match dock.theme {
                     ThemePreset::Glass => (dock.preferences.opacity as f32 / 100.0).max(0.48),
-                    ThemePreset::Macos => 0.62,
+                    ThemePreset::Macos => 0.56,
+                    ThemePreset::MacosDark => 0.64,
                     ThemePreset::Compact => 0.78,
                     ThemePreset::Solid | ThemePreset::Contrast => 1.0,
                 }
@@ -623,6 +625,20 @@ unsafe fn draw_container(
                 radiusX: radius,
                 radiusY: radius,
             };
+            if matches!(dock.theme, ThemePreset::Macos | ThemePreset::MacosDark) {
+                draw_soft_shadow(
+                    dc,
+                    brush,
+                    rect,
+                    radius,
+                    dock.dpi,
+                    if dock.theme == ThemePreset::MacosDark {
+                        0.32
+                    } else {
+                        0.18
+                    },
+                );
+            }
             brush.SetColor(&color(
                 theme.pill_rgb.0,
                 theme.pill_rgb.1,
@@ -630,14 +646,43 @@ unsafe fn draw_container(
                 container_alpha(dock, backdrop_enabled),
             ));
             dc.FillRoundedRectangle(&pill, brush);
-            if dock.theme == ThemePreset::Glass {
+            if dock.theme.is_glassy() {
                 materials.sheen.SetStartPoint(D2D_POINT_2F { x: l, y: t });
                 materials.sheen.SetEndPoint(D2D_POINT_2F { x: l, y: b });
-                materials.sheen.SetOpacity(1.0);
+                materials.sheen.SetOpacity(match dock.theme {
+                    ThemePreset::Glass => 1.0,
+                    ThemePreset::Macos => 0.75,
+                    ThemePreset::MacosDark => 0.28,
+                    _ => 0.0,
+                });
                 dc.FillRoundedRectangle(&pill, &materials.sheen);
             }
-            brush.SetColor(&color(1.0, 1.0, 1.0, theme.border_alpha));
-            dc.DrawRoundedRectangle(&pill, brush, 1.0 * dock.dpi, None);
+            if matches!(dock.theme, ThemePreset::Macos | ThemePreset::MacosDark) {
+                // macOS double hairline border: outer dark hairline + inner specular highlight
+                brush.SetColor(&color(
+                    0.0,
+                    0.0,
+                    0.0,
+                    if dock.theme == ThemePreset::MacosDark {
+                        0.36
+                    } else {
+                        0.16
+                    },
+                ));
+                dc.DrawRoundedRectangle(&pill, brush, 1.0 * dock.dpi, None);
+                draw_specular_rounded_border(
+                    dc,
+                    brush,
+                    materials,
+                    inset_rect(rect, 0.75 * dock.dpi, 0.75 * dock.dpi),
+                    (radius - 0.75 * dock.dpi).max(1.0),
+                    dock.dpi,
+                    dock.theme,
+                );
+            } else {
+                brush.SetColor(&color(1.0, 1.0, 1.0, theme.border_alpha));
+                dc.DrawRoundedRectangle(&pill, brush, 1.0 * dock.dpi, None);
+            }
             draw_agent_zone_capsule(dc, brush, frame, dock, base, theme.pill_radius, palette);
         }
         DockStyle::Hairline => {
@@ -1193,6 +1238,7 @@ pub unsafe fn draw(
                 | ItemRole::Drawer
                 | ItemRole::Overflow
                 | ItemRole::SystemTray
+                | ItemRole::Trash
         ) {
             draw_system_button(dc, brush, dock, item.role, tile, p);
             continue;
@@ -1200,8 +1246,13 @@ pub unsafe fn draw(
 
         match icons.get(ic.idx).and_then(|o| o.as_ref()) {
             Some(bmp) => {
+                let draw_bounds = if dock.uniform_icon_tiles && dock.style != DockStyle::Tiles {
+                    draw_squircle_tile_backing(dc, brush, materials, dock, tile, p)
+                } else {
+                    tile
+                };
                 let size = bmp.GetSize();
-                let dest = fit_rect(tile, size.width, size.height);
+                let dest = fit_rect(draw_bounds, size.width, size.height);
                 dc.DrawBitmap(
                     bmp,
                     Some(&dest),
@@ -1919,6 +1970,12 @@ fn system_button_colors(role: ItemRole, theme: ThemePreset) -> SystemButtonColor
             accent: rgb8(242, 118, 86),
             detail: rgb8(254, 248, 236),
         },
+        ItemRole::Trash => SystemButtonColors {
+            primary: rgb8(196, 206, 220),
+            secondary: rgb8(136, 148, 166),
+            accent: rgb8(252, 194, 96),
+            detail: rgb8(248, 250, 254),
+        },
         _ => SystemButtonColors {
             primary: rgb8(252, 176, 74),
             secondary: rgb8(64, 218, 190),
@@ -1990,7 +2047,141 @@ unsafe fn draw_system_button(
         ItemRole::Control => draw_control(dc, brush, tile, colors, alpha, shadow_dy),
         ItemRole::Overflow => draw_overflow_dots(dc, brush, tile, colors, alpha, shadow_dy),
         ItemRole::SystemTray => draw_tray_chevron(dc, brush, tile, colors, alpha, shadow_dy),
+        ItemRole::Trash => draw_trash(
+            dc,
+            brush,
+            dock.theme,
+            tile,
+            colors,
+            alpha,
+            dock.trash_count > 0,
+            shadow_dy,
+        ),
         _ => {}
+    }
+}
+
+/// Uniform macOS-style squircle tile backing for icons when `uniform_icon_tiles` is enabled.
+/// Returns the inset rect inside the squircle where the app bitmap should be drawn.
+unsafe fn draw_squircle_tile_backing(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    materials: &MaterialBrushes,
+    dock: &Dock,
+    tile: D2D_RECT_F,
+    alpha: f32,
+) -> D2D_RECT_F {
+    let size = tile.right - tile.left;
+    let margin = size * 0.04;
+    let rect = inset_rect(tile, margin, margin);
+    let w = rect.right - rect.left;
+    let radius = w * 0.225;
+    let rr = D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: radius,
+        radiusY: radius,
+    };
+    if dock.theme != ThemePreset::Contrast {
+        draw_soft_shadow(dc, brush, rect, radius, dock.dpi * 0.7, 0.20 * alpha);
+    }
+    let fill = match dock.theme {
+        ThemePreset::Contrast => color(0.0, 0.0, 0.0, alpha),
+        t if t.is_light() => color(0.98, 0.985, 0.995, 0.93 * alpha),
+        _ => color(0.17, 0.19, 0.23, 0.92 * alpha),
+    };
+    brush.SetColor(&fill);
+    dc.FillRoundedRectangle(&rr, brush);
+    if dock.theme != ThemePreset::Contrast {
+        materials.sheen.SetStartPoint(D2D_POINT_2F {
+            x: rect.left,
+            y: rect.top,
+        });
+        materials.sheen.SetEndPoint(D2D_POINT_2F {
+            x: rect.left,
+            y: rect.bottom,
+        });
+        materials
+            .sheen
+            .SetOpacity((if dock.theme.is_light() { 0.45 } else { 0.22 }) * alpha);
+        dc.FillRoundedRectangle(&rr, &materials.sheen);
+    }
+    draw_specular_rounded_border(dc, brush, materials, rect, radius, dock.dpi, dock.theme);
+    let inner_pad = w * 0.135;
+    inset_rect(rect, inner_pad, inner_pad)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_trash(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    theme: ThemePreset,
+    tile: D2D_RECT_F,
+    colors: SystemButtonColors,
+    alpha: f32,
+    has_items: bool,
+    shadow_dy: Option<f32>,
+) {
+    let size = tile.right - tile.left;
+    let body = tile_subrect(tile, 0.20, 0.26, 0.80, 0.86);
+    let rim = tile_subrect(tile, 0.16, 0.20, 0.84, 0.30);
+
+    // When non-empty, draw crisp pastel crumpled papers peeking above the rim.
+    if has_items {
+        fill_flat_rr(
+            dc,
+            brush,
+            tile_subrect(tile, 0.26, 0.12, 0.54, 0.34),
+            size * 0.07,
+            colors.detail,
+            alpha * 0.96,
+            shadow_dy,
+        );
+        fill_flat_rr(
+            dc,
+            brush,
+            tile_subrect(tile, 0.46, 0.10, 0.74, 0.33),
+            size * 0.07,
+            colors.accent,
+            alpha * 0.94,
+            None,
+        );
+    }
+
+    // Main translucent silver-porcelain basket body
+    fill_flat_rr(
+        dc,
+        brush,
+        body,
+        size * 0.11,
+        colors.primary,
+        alpha * 0.94,
+        shadow_dy,
+    );
+
+    // Top metallic rim
+    fill_flat_rr(
+        dc,
+        brush,
+        rim,
+        size * 0.05,
+        if theme == ThemePreset::Contrast {
+            colors.secondary
+        } else {
+            colors.detail
+        },
+        alpha,
+        None,
+    );
+
+    // Three vertical basket ribs
+    let rib_rgb = if theme == ThemePreset::Contrast {
+        colors.detail
+    } else {
+        colors.secondary
+    };
+    for frac in [0.35_f32, 0.50, 0.65] {
+        let rib = tile_subrect(tile, frac - 0.032, 0.36, frac + 0.032, 0.77);
+        fill_flat_rr(dc, brush, rib, size * 0.028, rib_rgb, alpha * 0.75, None);
     }
 }
 
@@ -2565,6 +2756,7 @@ mod tests {
                 ItemRole::Control,
                 ItemRole::Overflow,
                 ItemRole::SystemTray,
+                ItemRole::Trash,
             ] {
                 let c = system_button_colors(role, theme);
                 let min_ratio = if theme == ThemePreset::Contrast {
