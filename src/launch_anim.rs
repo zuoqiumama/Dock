@@ -41,13 +41,16 @@ use crate::glass::Glass;
 use crate::theme::ThemePreset;
 use crate::windows_list;
 
+pub(crate) mod panel;
+pub(crate) use panel::PanelGenie;
+
 #[link(name = "user32")]
 extern "system" {
     fn PrintWindow(hwnd: HWND, hdcblt: HDC, nflags: u32) -> BOOL;
 }
 
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
-const GENIE_DURATION: Duration = Duration::from_millis(320);
+pub(crate) const GENIE_DURATION: Duration = Duration::from_millis(320);
 const SETTLE_DURATION: Duration = Duration::from_millis(64);
 const GENIE_STRIPS: usize = 56;
 const MAX_CACHED_SNAPSHOTS: usize = 6;
@@ -178,8 +181,12 @@ pub fn ease_in_out_cubic(t: f32) -> f32 {
 fn genie_progress(kind: TransitionKind, raw_t: f32) -> f32 {
     match kind {
         TransitionKind::MinimizeToDock => ease_in_out_sine(raw_t),
-        TransitionKind::RestoreFromDock => 1.0 - ease_out_cubic(raw_t),
+        TransitionKind::RestoreFromDock => restore_progress(raw_t),
     }
+}
+
+pub(crate) fn restore_progress(raw_t: f32) -> f32 {
+    1.0 - ease_out_cubic(raw_t)
 }
 
 pub fn genie_opacity(progress: f32) -> f32 {

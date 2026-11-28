@@ -4394,22 +4394,24 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 }
                             }
                         }
-                        dock::ItemRole::Control => {
-                            // Anchor the panel above this button's center, then toggle.
-                            let (acx, atop) = anchor_above(hwnd, app, i);
-                            control_center::toggle(hwnd, acx, atop);
-                            app.dock.bump(i);
-                            app.animating = true;
+                        dock::ItemRole::Control | dock::ItemRole::Drawer => {
+                            if !fullscreen_app_present(hwnd) {
+                                let (cx, top) = anchor_above(hwnd, app, i);
+                                let width = dock_icon_screen_rect(hwnd, app, i)
+                                    .map_or(app.dock.base_icon() as i32, |icon| icon.width());
+                                let animate = app.settings.launch_animation
+                                    && !app.settings.layout.reduce_motion;
+                                if role == dock::ItemRole::Drawer {
+                                    drawer::toggle(hwnd, cx, top, width, animate);
+                                } else {
+                                    control_center::toggle(hwnd, cx, top, width, animate);
+                                }
+                                app.dock.bump(i);
+                                app.animating = true;
+                            }
                         }
                         dock::ItemRole::SystemTray => {
                             open_native_tray(hwnd, app);
-                            app.dock.bump(i);
-                            app.animating = true;
-                        }
-                        dock::ItemRole::Drawer => {
-                            // Anchor the drawer above this button's center, then toggle.
-                            let (acx, atop) = anchor_above(hwnd, app, i);
-                            drawer::toggle(hwnd, acx, atop);
                             app.dock.bump(i);
                             app.animating = true;
                         }
@@ -4708,6 +4710,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if fullscreen {
                     launch_anim::cancel_for_fullscreen();
                     app.dock.cancel_launch_bounce();
+                    control_center::hide();
                 }
                 if fullscreen_suppressed(app) && app.dock.reveal <= 0.01 {
                     set_window_hidden(hwnd, app, true);

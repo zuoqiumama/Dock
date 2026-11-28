@@ -40,6 +40,8 @@ use crate::content::fallback_visual;
 use crate::desktop_scan::{self, Pidl};
 use crate::drawer_layout::{self, Layout, Section, SectionKind};
 use crate::glass::Glass;
+use crate::launch_anim::panel::{transition_from, CLOSE_ANIM_SECS, OPEN_ANIM_SECS};
+use crate::launch_anim::PanelGenie;
 use crate::menu_style::MenuIcon;
 use crate::theme::SurfaceTheme;
 
@@ -63,17 +65,6 @@ struct DragState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct PanelMotion {
-    alpha: f32,
-    e: f32,
-}
-
-impl PanelMotion {
-    const HIDDEN: Self = Self { alpha: 0.0, e: 0.0 };
-    const VISIBLE: Self = Self { alpha: 1.0, e: 1.0 };
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
 struct ReopenGuard {
     owner: isize,
     tick: u32,
@@ -93,10 +84,6 @@ const LABEL_INSET: f32 = 2.0;
 const LABEL_BOTTOM_PAD: f32 = 4.0;
 const GAP_X: f32 = 4.0;
 const GAP_Y: f32 = 2.0;
-const OPEN_ANIM_SECS: f32 = 0.26;
-const CLOSE_ANIM_SECS: f32 = 0.13;
-/// How far (device px @96dpi) the panel rises into place as it pops open.
-const RISE: f32 = 12.0;
 const SECTION_H: f32 = 26.0; // per-category header row height
 const SECTION_GAP: f32 = 6.0; // vertical gap between category sections
 const ADD_H: f32 = 34.0; // fixed footer with the "new category" button
@@ -255,7 +242,7 @@ struct Drawer {
     dpi: f32,
     width: f32,
     height: f32,
-    anchor_x: f32, // dock-button centre in client px → the pop's horizontal scale origin
+    genie: PanelGenie,
     viewport_h: f32, // device px of the scrollable area (below the fixed title)
     scroll: f32,
     max_scroll: f32,
@@ -269,7 +256,7 @@ struct Drawer {
     reduced_motion: bool,
     animating: bool,
     anim_start: Instant,
-    motion_from: PanelMotion,
+    collapse_from: f32,
     pending_icons: Vec<usize>, // entry indices still waiting for a GPU bitmap
     icon_timer_armed: bool,
     icon_reveal: IconReveal,
@@ -330,40 +317,6 @@ fn in_rect(rc: &D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= rc.left && x <= rc.right && y >= rc.top && y <= rc.bottom
 }
 
-fn smoothstep(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn ease_in_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * t
-}
-
-/// Snappy onset with a long, gentle settle — reads as more "premium" than cubic and,
-/// unlike a back-ease, never overshoots past 1.0 (the window is sized to the panel, so
-/// an overshoot would clip).
-fn ease_out_quint(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(5)
-}
-
-fn transition_from(from: PanelMotion, closing: bool, elapsed: f32) -> PanelMotion {
-    if closing {
-        let t = (elapsed / CLOSE_ANIM_SECS).clamp(0.0, 1.0);
-        PanelMotion {
-            alpha: from.alpha * (1.0 - smoothstep(t)),
-            e: from.e * (1.0 - ease_in_cubic(t)),
-        }
-    } else {
-        let t = (elapsed / OPEN_ANIM_SECS).clamp(0.0, 1.0);
-        PanelMotion {
-            alpha: from.alpha + (1.0 - from.alpha) * smoothstep(t),
-            e: from.e + (1.0 - from.e) * ease_out_quint(t),
-        }
-    }
-}
-
 fn click_away_guard(owner: isize, activated: isize, tick: u32) -> Option<ReopenGuard> {
     (owner != 0 && activated == owner).then_some(ReopenGuard { owner, tick })
 }
@@ -392,60 +345,15 @@ fn clear_reopen_guard() {
     CLICK_AWAY_GUARD.with(|slot| *slot.borrow_mut() = None);
 }
 
-/// Matrix product `a * b` (apply `a`, then `b`) — composes the scroll + open transforms.
-fn mul(a: Matrix3x2, b: Matrix3x2) -> Matrix3x2 {
-    Matrix3x2 {
-        M11: a.M11 * b.M11 + a.M12 * b.M21,
-        M12: a.M11 * b.M12 + a.M12 * b.M22,
-        M21: a.M21 * b.M11 + a.M22 * b.M21,
-        M22: a.M21 * b.M12 + a.M22 * b.M22,
-        M31: a.M31 * b.M11 + a.M32 * b.M21 + b.M31,
-        M32: a.M31 * b.M12 + a.M32 * b.M22 + b.M32,
-    }
-}
-
-/// Uniform scale `s` about anchor (ax, ay), plus a vertical offset `dy`.
-fn scale_about(s: f32, ax: f32, ay: f32, dy: f32) -> Matrix3x2 {
-    Matrix3x2 {
-        M11: s,
-        M12: 0.0,
-        M21: 0.0,
-        M22: s,
-        M31: ax * (1.0 - s),
-        M32: ay * (1.0 - s) + dy,
-    }
-}
-
-fn panel_transform(motion: PanelMotion, anchor_x: f32, height: f32, dpi: f32) -> Matrix3x2 {
-    let scale = 0.96 + 0.04 * motion.e;
-    let dy = (1.0 - motion.e) * RISE * dpi;
-    scale_about(scale, anchor_x, height, dy)
-}
-
-#[cfg(test)]
-fn transform_point(m: Matrix3x2, x: f32, y: f32) -> (f32, f32) {
-    (x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32)
-}
-
-fn inverse_transform_point(m: Matrix3x2, x: f32, y: f32) -> Option<(f32, f32)> {
-    let det = m.M11 * m.M22 - m.M12 * m.M21;
-    if det.abs() <= f32::EPSILON {
-        return None;
-    }
-    let x = x - m.M31;
-    let y = y - m.M32;
-    Some(((x * m.M22 - y * m.M21) / det, (y * m.M11 - x * m.M12) / det))
-}
-
 fn content_point_from_client(
-    base: Matrix3x2,
+    genie: &PanelGenie,
     grid_top: f32,
     viewport_h: f32,
     scroll: f32,
     x: f32,
     y: f32,
 ) -> Option<(f32, f32)> {
-    let (x, y) = inverse_transform_point(base, x, y)?;
+    let (x, y) = genie.source_point(x, y)?;
     if y < grid_top || y > grid_top + viewport_h {
         return None;
     }
@@ -622,24 +530,15 @@ impl Drawer {
         HEADER_H * self.dpi
     }
 
-    fn motion_at(&self, elapsed: f32) -> PanelMotion {
+    fn collapse(&self) -> f32 {
         if self.reduced_motion {
-            if self.closing {
-                PanelMotion::HIDDEN
-            } else {
-                PanelMotion::VISIBLE
-            }
-        } else {
-            transition_from(self.motion_from, self.closing, elapsed)
+            return if self.closing { 1.0 } else { 0.0 };
         }
-    }
-
-    fn motion(&self) -> PanelMotion {
-        self.motion_at(self.anim_start.elapsed().as_secs_f32())
-    }
-
-    fn base_transform(&self, motion: PanelMotion) -> Matrix3x2 {
-        panel_transform(motion, self.anchor_x, self.height, self.dpi)
+        transition_from(
+            self.collapse_from,
+            self.closing,
+            self.anim_start.elapsed().as_secs_f32(),
+        )
     }
 
     /// Recompute the sections + geometry from the current entries and categories,
@@ -671,9 +570,9 @@ impl Drawer {
     }
 
     /// Map a client point through the inverse panel transform into un-scrolled content.
-    fn content_point(&self, x: f32, y: f32, motion: PanelMotion) -> Option<(f32, f32)> {
+    fn content_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
         content_point_from_client(
-            self.base_transform(motion),
+            &self.genie,
             self.grid_top(),
             self.viewport_h,
             self.scroll,
@@ -683,8 +582,8 @@ impl Drawer {
     }
 
     /// The layout cell index under a client-space point, at its current animated pose.
-    fn hit_cell(&self, x: f32, y: f32, motion: PanelMotion) -> Option<usize> {
-        let (cx, cy) = self.content_point(x, y, motion)?;
+    fn hit_cell(&self, x: f32, y: f32) -> Option<usize> {
+        let (cx, cy) = self.content_point(x, y)?;
         self.layout
             .cells
             .iter()
@@ -692,21 +591,16 @@ impl Drawer {
     }
 
     /// True if a client-space point is over the "new category" button.
-    fn hit_add_button(&self, x: f32, y: f32, motion: PanelMotion) -> bool {
-        inverse_transform_point(self.base_transform(motion), x, y).is_some_and(|(cx, cy)| {
+    fn hit_add_button(&self, x: f32, y: f32) -> bool {
+        self.genie.source_point(x, y).is_some_and(|(cx, cy)| {
             in_rect(&footer_button(self.width, self.height, self.dpi), cx, cy)
         })
     }
 
     /// A custom category's rename/delete button under a client-space point, returned as
     /// `(category index, action)`. Only custom sections carry these controls.
-    fn hit_header_action(
-        &self,
-        x: f32,
-        y: f32,
-        motion: PanelMotion,
-    ) -> Option<(usize, HeaderAction)> {
-        let (cx, cy) = self.content_point(x, y, motion)?;
+    fn hit_header_action(&self, x: f32, y: f32) -> Option<(usize, HeaderAction)> {
+        let (cx, cy) = self.content_point(x, y)?;
         for band in &self.layout.bands {
             if let SectionKind::Custom(ci) = self.sections[band.section].kind {
                 let (rename, delete) = header_action_rects(to_d2d(band.header), self.dpi);
@@ -1306,23 +1200,35 @@ unsafe fn draw_cell(
 }
 
 unsafe fn render(panel: &Drawer) {
-    let motion = panel.motion();
-    let a = motion.alpha;
+    render_frame(panel, true);
+}
+
+unsafe fn render_frame(panel: &Drawer, content_changed: bool) {
+    let result = panel.genie.present(
+        &panel.glass,
+        panel.collapse(),
+        content_changed || panel.drag.as_ref().is_some_and(|d| d.active),
+        || paint_drawer(panel),
+    );
+    if let Err(error) = result {
+        let source = HWND(PANEL_HWND.load(Ordering::Relaxed) as *mut c_void);
+        crate::glass::report_present_error(
+            panel.owner,
+            source,
+            "应用抽屉 GPU 呈现失败",
+            error,
+            &RENDER_ERROR_POSTED,
+        );
+    }
+}
+
+unsafe fn paint_drawer(panel: &Drawer) {
+    let a = 1.0;
     let dpi = panel.dpi;
     let s = |v: f32| v * dpi;
     let dc = panel.glass.dc();
-
-    // The whole panel subtly scales and rises from the dock button. We anchor the scale
-    // at the button's X (not the panel centre) so a panel clamped to a monitor edge still
-    // appears to grow *out of the button that summoned it*. Close reverses the same
-    // transform, keeping the motion spatial instead of snapping away.
-    let base = panel.base_transform(motion);
-
-    dc.BeginDraw();
     dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-    dc.SetTransform(&base);
-
-    // The card is opaque at rest. The opening animation still fades the whole panel.
+    // Compose the entire card at native resolution before projecting it.
     let bg = rect(
         0.5 * dpi,
         0.5 * dpi,
@@ -1473,14 +1379,14 @@ unsafe fn render(panel: &Drawer) {
     let grid_top = panel.grid_top();
     let viewport = rect(0.0, grid_top, panel.width, grid_top + panel.viewport_h);
     dc.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED);
-    dc.SetTransform(&mul(translate(0.0, grid_top - panel.scroll), base));
+    dc.SetTransform(&translate(0.0, grid_top - panel.scroll));
 
     let vis_top = panel.scroll;
     let vis_bot = panel.scroll + panel.viewport_h;
 
     // highlight the section a dragged tile would drop into (drawn under everything else)
     if let Some(drag) = panel.drag.as_ref().filter(|d| d.active) {
-        if let Some((cx, cy)) = panel.content_point(drag.cur_x, drag.cur_y, motion) {
+        if let Some((cx, cy)) = panel.content_point(drag.cur_x, drag.cur_y) {
             let m = metrics(panel.width, panel.dpi);
             if let Some((sec_idx, _)) =
                 drawer_layout::drop_target(&panel.sections, &panel.layout, &m, cx, cy)
@@ -1585,7 +1491,7 @@ unsafe fn render(panel: &Drawer) {
         );
     }
 
-    dc.SetTransform(&base);
+    dc.SetTransform(&Matrix3x2::identity());
     dc.PopAxisAlignedClip();
 
     let footer = footer_button(panel.width, panel.height, dpi);
@@ -1644,7 +1550,7 @@ unsafe fn render(panel: &Drawer) {
 
     // --- drag ghost: keep the raw client pointer centred under the base transform ---
     if let Some(drag) = panel.drag.as_ref().filter(|d| d.active) {
-        if let Some((px, py)) = inverse_transform_point(base, drag.cur_x, drag.cur_y) {
+        if let Some((px, py)) = panel.genie.source_point(drag.cur_x, drag.cur_y) {
             let grid = metrics(panel.width, dpi);
             let cw = grid.cell_w;
             let ch = grid.cell_h.max(panel.entries[drag.entry].tile_height);
@@ -1678,18 +1584,6 @@ unsafe fn render(panel: &Drawer) {
             draw_cell(panel, gcell, &panel.entries[drag.entry], a, false, false);
         }
     }
-
-    dc.SetTransform(&Matrix3x2::identity());
-    if let Err(error) = panel.glass.present() {
-        let source = HWND(PANEL_HWND.load(Ordering::Relaxed) as *mut c_void);
-        crate::glass::report_present_error(
-            panel.owner,
-            source,
-            "应用抽屉 GPU 呈现失败",
-            error,
-            &RENDER_ERROR_POSTED,
-        );
-    }
 }
 
 unsafe fn wake_owner(panel: &Drawer) {
@@ -1698,14 +1592,14 @@ unsafe fn wake_owner(panel: &Drawer) {
     }
 }
 
-/// Drive the open/close fade. Returns false once settled so the caller stops re-posting.
+/// Drive the Genie transition until the drawer reaches its final pose.
 unsafe fn animate(hwnd: HWND, panel: &mut Drawer) -> bool {
     if !panel.animating {
         return false;
     }
     // Sample before drawing so a frame that straddles the end still gets its final pose.
     let elapsed = panel.anim_start.elapsed().as_secs_f32();
-    render(panel);
+    render_frame(panel, false);
     if panel.closing && elapsed >= CLOSE_ANIM_SECS {
         let _ = DestroyWindow(hwnd);
         return false;
@@ -1723,7 +1617,7 @@ unsafe fn start_close(hwnd: HWND, panel: &mut Drawer) {
     if panel.closing {
         return;
     }
-    panel.motion_from = panel.motion();
+    panel.collapse_from = panel.genie.presented();
     panel.closing = true;
     let _ = KillTimer(hwnd, TIMER_ICON_REVEAL);
     panel.icon_reveal = IconReveal::default();
@@ -1744,7 +1638,7 @@ unsafe fn reopen(hwnd: HWND, panel: &mut Drawer) {
     if !panel.closing {
         return;
     }
-    panel.motion_from = panel.motion();
+    panel.collapse_from = panel.genie.presented();
     panel.closing = false;
     panel.animating = !panel.reduced_motion;
     panel.anim_start = if panel.reduced_motion {
@@ -1782,7 +1676,7 @@ unsafe fn on_down(hwnd: HWND, panel: &mut Drawer, x: f32, y: f32) {
     if panel.closing {
         return;
     }
-    if let Some(ci) = panel.hit_cell(x, y, panel.motion()) {
+    if let Some(ci) = panel.hit_cell(x, y) {
         panel.drag = Some(DragState {
             entry: panel.layout.cells[ci].entry,
             start_x: x,
@@ -1813,9 +1707,8 @@ unsafe fn on_move(panel: &mut Drawer, x: f32, y: f32) {
         }
         return;
     }
-    let motion = panel.motion();
-    let hovered = panel.hit_cell(x, y, motion).map(|i| i as i32).unwrap_or(-1);
-    let add_hovered = panel.hit_add_button(x, y, motion);
+    let hovered = panel.hit_cell(x, y).map(|i| i as i32).unwrap_or(-1);
+    let add_hovered = panel.hit_add_button(x, y);
     if hovered != panel.hovered || add_hovered != panel.add_hovered {
         panel.hovered = hovered;
         panel.add_hovered = add_hovered;
@@ -2227,8 +2120,7 @@ unsafe fn commit_drop(panel: &mut Drawer, entry: usize, x: f32, y: f32) {
     if panel.closing {
         return;
     }
-    let motion = panel.motion();
-    let Some((cx, cy)) = panel.content_point(x, y, motion) else {
+    let Some((cx, cy)) = panel.content_point(x, y) else {
         return;
     };
     let m = metrics(panel.width, panel.dpi);
@@ -2374,14 +2266,13 @@ unsafe fn on_up(hwnd: HWND, panel: &mut Drawer, x: f32, y: f32) -> DrawerAction 
             return DrawerAction::Launch(panel.entries[drag.entry].launch_target());
         }
     } else {
-        let motion = panel.motion();
         // Not a tile press: category rename/delete controls, then the "new category" button.
-        if let Some((ci, action)) = panel.hit_header_action(x, y, motion) {
+        if let Some((ci, action)) = panel.hit_header_action(x, y) {
             match action {
                 HeaderAction::Delete => delete_category(panel, ci),
                 HeaderAction::Rename => return DrawerAction::Rename(ci),
             }
-        } else if panel.hit_add_button(x, y, motion) {
+        } else if panel.hit_add_button(x, y) {
             return DrawerAction::CreateCategory(None);
         }
     }
@@ -2391,7 +2282,13 @@ unsafe fn on_up(hwnd: HWND, panel: &mut Drawer, x: f32, y: f32) -> DrawerAction 
 
 /// Open the drawer anchored above the dock button, sized to fit the desktop programs
 /// and clamped to the work area above the dock (rows scroll if there are too many).
-unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
+unsafe fn open(
+    dock_hwnd: HWND,
+    anchor_cx: i32,
+    anchor_top: i32,
+    button_width: i32,
+    animate_open: bool,
+) {
     RENDER_ERROR_POSTED.store(false, Ordering::Relaxed);
     let instance: HINSTANCE = match GetModuleHandleW(None) {
         Ok(module) => module.into(),
@@ -2537,7 +2434,7 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
     let icon_view_keys = visible_tile_indices(&layout.cells, 0.0, viewport_h)
         .map(|index| entries[index].key.clone())
         .collect();
-    let reduced_motion = crate::dock_layout(dock_hwnd).reduce_motion;
+    let reduced_motion = !animate_open;
 
     let panel = Box::into_raw(Box::new(Drawer {
         lifetime: Rc::new(()),
@@ -2565,7 +2462,12 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         dpi,
         width,
         height,
-        anchor_x,
+        genie: PanelGenie::new(
+            width as i32,
+            height as i32,
+            anchor_x.round() as i32,
+            button_width,
+        ),
         viewport_h,
         scroll: 0.0,
         max_scroll,
@@ -2583,7 +2485,7 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         } else {
             Instant::now()
         },
-        motion_from: PanelMotion::HIDDEN,
+        collapse_from: 1.0,
         pending_icons,
         icon_timer_armed: false,
         icon_reveal: IconReveal::default(),
@@ -2595,6 +2497,10 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
     PANEL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
     render(&*panel);
+    if crate::fullscreen_app_present(dock_hwnd) {
+        let _ = DestroyWindow(hwnd);
+        return;
+    }
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = SetForegroundWindow(hwnd);
     schedule_icon_load(hwnd, &mut *panel);
@@ -2688,7 +2594,13 @@ pub unsafe fn shutdown() {
 /// Toggle the drawer anchored above a dock button. The click that dismisses through
 /// click-away stays consumed even while the close animation is still running; only a
 /// separate toggle reverses that closing window in place.
-pub unsafe fn toggle(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
+pub unsafe fn toggle(
+    dock_hwnd: HWND,
+    anchor_cx: i32,
+    anchor_top: i32,
+    button_width: i32,
+    animate_open: bool,
+) {
     let existing = PANEL_HWND.load(Ordering::Relaxed);
     if existing != 0 {
         let hwnd = HWND(existing as *mut c_void);
@@ -2718,7 +2630,7 @@ pub unsafe fn toggle(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
     if consume_reopen_guard(dock_hwnd, GetTickCount()) {
         return;
     }
-    open(dock_hwnd, anchor_cx, anchor_top);
+    open(dock_hwnd, anchor_cx, anchor_top, button_width, animate_open);
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -2780,7 +2692,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         return LRESULT(0);
                     }
                     panel
-                        .hit_cell(x, y, panel.motion())
+                        .hit_cell(x, y)
                         .map(|ci| panel.entries[panel.layout.cells[ci].entry].key.clone())
                 };
                 if let Some(key) = entry_key {
@@ -3004,10 +2916,10 @@ mod tests {
     };
     use super::{
         click_away_guard, content_point_from_client, fit_icon, focused_cell_for_key,
-        focused_cell_key, ime_owns_key, in_rect, mul, panel_transform, push_query_utf16, rect,
+        focused_cell_key, ime_owns_key, in_rect, push_query_utf16, rect,
         reopen_closing_with_toggle, take_desktop_refresh_pending, take_reopen_guard,
-        transform_point, transition_from, translate, PanelMotion, CLOSE_ANIM_SECS, D2D_SIZE_F,
-        MAX_QUERY_CHARS, OPEN_ANIM_SECS, REOPEN_GUARD_MS,
+        transition_from, PanelGenie, CLOSE_ANIM_SECS, D2D_SIZE_F, MAX_QUERY_CHARS, OPEN_ANIM_SECS,
+        REOPEN_GUARD_MS,
     };
     use std::rc::Rc;
     use windows::Win32::Foundation::HWND;
@@ -3407,11 +3319,6 @@ mod tests {
         );
     }
 
-    fn assert_motion(actual: PanelMotion, expected: PanelMotion) {
-        assert_close(actual.alpha, expected.alpha);
-        assert_close(actual.e, expected.e);
-    }
-
     #[test]
     fn small_shell_icons_fill_the_drawer_slot() {
         let dest = fit_icon(
@@ -3454,51 +3361,25 @@ mod tests {
     }
 
     #[test]
-    fn middle_frame_render_point_inverts_to_the_same_content_hit() {
-        let motion = transition_from(PanelMotion::HIDDEN, false, OPEN_ANIM_SECS * 0.43);
-        assert!(motion.e > 0.0 && motion.e < 1.0);
-        let base = panel_transform(motion, 117.0, 420.0, 1.5);
-        let grid_top = 48.0;
-        let viewport_h = 280.0;
-        let scroll = 73.0;
-        let content = (88.0, 146.0);
-        let content_to_client = mul(translate(0.0, grid_top - scroll), base);
-        let client = transform_point(content_to_client, content.0, content.1);
-
-        let hit = content_point_from_client(base, grid_top, viewport_h, scroll, client.0, client.1)
-            .expect("rendered content point must remain inside the viewport");
-        assert_close(hit.0, content.0);
-        assert_close(hit.1, content.1);
-        assert!(in_rect(&rect(40.0, 120.0, 140.0, 200.0), hit.0, hit.1));
-
-        let title = transform_point(base, 88.0, grid_top - 0.5);
-        assert!(
-            content_point_from_client(base, grid_top, viewport_h, scroll, title.0, title.1,)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn scrolled_header_actions_share_the_grid_transform_during_open_and_close() {
+    fn scrolled_header_and_grid_hits_use_the_presented_card() {
+        let genie = PanelGenie::new(320, 420, 70, 48);
         let (rename, delete) = super::header_action_rects(rect(12.0, 120.0, 300.0, 150.0), 1.0);
         let grid_top = 72.0;
-        let viewport_h = 240.0;
         let scroll = 90.0;
-        for motion in [
-            transition_from(PanelMotion::HIDDEN, false, OPEN_ANIM_SECS * 0.1),
-            transition_from(PanelMotion::VISIBLE, true, CLOSE_ANIM_SECS * 0.6),
-        ] {
-            let base = panel_transform(motion, 70.0, 420.0, 1.0);
-            let drawing = mul(translate(0.0, grid_top - scroll), base);
+        for collapse in [0.0, 0.32, 0.65] {
             for (button, other) in [(rename, delete), (delete, rename)] {
-                let client = transform_point(drawing, button.left + 1.0, button.top + 1.0);
-                let hit = content_point_from_client(
-                    base, grid_top, viewport_h, scroll, client.0, client.1,
-                )
-                .unwrap();
-                assert!(in_rect(&button, hit.0, hit.1));
-                assert!(!in_rect(&other, hit.0, hit.1));
+                let (x, y) = genie.project_test_point(
+                    collapse,
+                    button.left + 1.0,
+                    grid_top - scroll + button.top + 1.0,
+                );
+                let (cx, cy) =
+                    content_point_from_client(&genie, grid_top, 240.0, scroll, x, y).unwrap();
+                assert!(in_rect(&button, cx, cy));
+                assert!(!in_rect(&other, cx, cy));
             }
+            let (x, y) = genie.project_test_point(collapse, 88.0, grid_top - 1.0);
+            assert!(content_point_from_client(&genie, grid_top, 240.0, scroll, x, y).is_none());
         }
     }
 
@@ -3556,21 +3437,13 @@ mod tests {
 
     #[test]
     fn close_reopen_is_continuous_and_preserves_normal_curves() {
-        let opening = transition_from(PanelMotion::HIDDEN, false, OPEN_ANIM_SECS * 0.5);
-        assert_close(opening.alpha, 0.5);
-        assert_close(opening.e, 0.96875);
-        let closing = transition_from(PanelMotion::VISIBLE, true, CLOSE_ANIM_SECS * 0.5);
-        assert_close(closing.alpha, 0.5);
-        assert_close(closing.e, 0.875);
-
-        let sampled = transition_from(PanelMotion::VISIBLE, true, CLOSE_ANIM_SECS * 0.37);
-        assert!(sampled.alpha > 0.0 && sampled.alpha < 1.0);
-        assert!(sampled.e > 0.0 && sampled.e < 1.0);
-        assert_motion(transition_from(sampled, false, 0.0), sampled);
-        assert_motion(
-            transition_from(sampled, false, OPEN_ANIM_SECS),
-            PanelMotion::VISIBLE,
-        );
+        let halfway = transition_from(1.0, false, OPEN_ANIM_SECS * 0.5);
+        assert_close(halfway, 0.125);
+        assert_close(transition_from(halfway, true, 0.0), halfway);
+        let closing = transition_from(halfway, true, CLOSE_ANIM_SECS * 0.37);
+        assert!(closing > halfway && closing < 1.0);
+        assert_close(transition_from(closing, false, 0.0), closing);
+        assert_close(transition_from(closing, false, OPEN_ANIM_SECS), 0.0);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! when it loses focus (click-away), on Esc, or when its toggle button is hit again.
 
 use core::ffi::c_void;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::glass::Glass;
+use crate::launch_anim::panel::{transition_from, CLOSE_ANIM_SECS};
+use crate::launch_anim::{PanelGenie, GENIE_DURATION};
 use crate::sysctl::{self, AudioControl};
 use crate::theme::SurfaceTheme;
 
@@ -183,6 +186,12 @@ struct Panel {
     hovered: PanelAction,
     dragging: bool,
     reduced_motion: bool,
+    genie: PanelGenie,
+    animate_visibility: bool,
+    closing: bool,
+    collapse_from: f32,
+    animating: bool,
+    presented_view_offset: Cell<f32>,
     anim_start: Instant,
     view_anim_start: Instant,
     view_direction: f32,
@@ -409,34 +418,6 @@ fn view_content_alpha(elapsed_secs: f32) -> f32 {
 
 fn view_content_offset_y(elapsed_secs: f32, direction: f32, dpi: f32) -> f32 {
     (1.0 - view_content_alpha(elapsed_secs)) * 8.0 * direction * dpi
-}
-
-fn open_panel_alpha(elapsed_secs: f32) -> f32 {
-    smoothstep(elapsed_secs / ANIM_SECS)
-}
-
-fn panel_translation_y(open_elapsed_secs: f32, dpi: f32) -> f32 {
-    (1.0 - open_panel_alpha(open_elapsed_secs)) * 8.0 * dpi
-}
-
-fn content_translation_y(
-    open_elapsed_secs: f32,
-    view_elapsed_secs: f32,
-    direction: f32,
-    dpi: f32,
-) -> f32 {
-    panel_translation_y(open_elapsed_secs, dpi)
-        + view_content_offset_y(view_elapsed_secs, direction, dpi)
-}
-
-fn content_pointer_y(
-    client_y: f32,
-    open_elapsed_secs: f32,
-    view_elapsed_secs: f32,
-    direction: f32,
-    dpi: f32,
-) -> f32 {
-    client_y - content_translation_y(open_elapsed_secs, view_elapsed_secs, direction, dpi)
 }
 
 fn click_away_targets_dock(inactive: bool, owner: HWND, next: HWND) -> bool {
@@ -1817,28 +1798,42 @@ unsafe fn draw_battery(panel: &Panel, lay: &Layout, a: f32) {
 }
 
 unsafe fn render(panel: &Panel) {
-    let open_elapsed = panel.anim_start.elapsed().as_secs_f32();
-    let open_a = open_panel_alpha(open_elapsed);
-    let view_elapsed = panel.view_anim_start.elapsed().as_secs_f32();
-    let view_a = view_content_alpha(view_elapsed);
-    let dpi = panel.dpi;
-    let lay = layout(panel.width, panel.height, dpi);
+    render_frame(panel, true, Instant::now());
+}
+
+unsafe fn render_frame(panel: &Panel, content_changed: bool, now: Instant) {
+    let collapse = transition_from(
+        panel.collapse_from,
+        panel.closing,
+        (now - panel.anim_start).as_secs_f32(),
+    );
+    let view_elapsed = (now - panel.view_anim_start).as_secs_f32();
+    let offset = view_content_offset_y(view_elapsed, panel.view_direction, panel.dpi);
+    let result = panel.genie.present(
+        &panel.glass,
+        collapse,
+        content_changed || view_elapsed < ANIM_SECS || panel.presented_view_offset.get() != offset,
+        || paint_panel(panel, view_content_alpha(view_elapsed), offset),
+    );
+    if let Err(error) = result {
+        let source = HWND(PANEL_HWND.load(Ordering::Relaxed) as *mut c_void);
+        crate::glass::report_present_error(
+            panel.owner,
+            source,
+            "控制中心 GPU 呈现失败",
+            error,
+            &RENDER_ERROR_POSTED,
+        );
+    } else {
+        panel.presented_view_offset.set(offset);
+    }
+}
+
+unsafe fn paint_panel(panel: &Panel, a: f32, content_ty: f32) {
+    let lay = layout(panel.width, panel.height, panel.dpi);
     let dc = panel.glass.dc();
-
-    dc.BeginDraw();
     dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-    let panel_ty = panel_translation_y(open_elapsed, dpi);
-    dc.SetTransform(&Matrix3x2 {
-        M11: 1.0,
-        M12: 0.0,
-        M21: 0.0,
-        M22: 1.0,
-        M31: 0.0,
-        M32: panel_ty,
-    });
-
-    draw_panel_background(panel, open_a);
-    let content_ty = content_translation_y(open_elapsed, view_elapsed, panel.view_direction, dpi);
+    draw_panel_background(panel, 1.0);
     dc.SetTransform(&Matrix3x2 {
         M11: 1.0,
         M12: 0.0,
@@ -1847,7 +1842,6 @@ unsafe fn render(panel: &Panel) {
         M31: 0.0,
         M32: content_ty,
     });
-    let a = open_a * view_a;
     match panel.view {
         PanelView::Main => draw_main(panel, &lay, a),
         PanelView::Audio => draw_audio(panel, &lay, a),
@@ -1858,16 +1852,6 @@ unsafe fn render(panel: &Panel) {
     }
 
     dc.SetTransform(&Matrix3x2::identity());
-    if let Err(error) = panel.glass.present() {
-        let source = HWND(PANEL_HWND.load(Ordering::Relaxed) as *mut c_void);
-        crate::glass::report_present_error(
-            panel.owner,
-            source,
-            "控制中心 GPU 呈现失败",
-            error,
-            &RENDER_ERROR_POSTED,
-        );
-    }
 }
 
 unsafe fn wake_owner(panel: &Panel) {
@@ -1876,11 +1860,22 @@ unsafe fn wake_owner(panel: &Panel) {
     }
 }
 
-/// Drive the open/view fade. Returns false once both animations have settled.
-unsafe fn animate(panel: &Panel) -> bool {
-    render(panel);
-    panel.anim_start.elapsed().as_secs_f32() < ANIM_SECS
-        || panel.view_anim_start.elapsed().as_secs_f32() < ANIM_SECS
+/// Paint the terminal pose once, then stop drawing until the content changes.
+unsafe fn animate(hwnd: HWND, panel: &mut Panel, now: Instant) -> bool {
+    if panel.animating {
+        let elapsed = now - panel.anim_start;
+        render_frame(panel, false, now);
+        if panel.closing {
+            let finished = elapsed.as_secs_f32() >= CLOSE_ANIM_SECS;
+            if finished {
+                let _ = DestroyWindow(hwnd);
+            }
+            return !finished;
+        }
+        panel.animating =
+            elapsed < GENIE_DURATION || (now - panel.view_anim_start).as_secs_f32() < ANIM_SECS;
+    }
+    panel.animating
 }
 
 /// Render one control-center frame from the Dock's shared, vsync-paced animation loop.
@@ -1896,7 +1891,35 @@ pub unsafe fn animate_frame() -> bool {
         return false;
     }
 
-    animate(&*ptr)
+    animate(hwnd, &mut *ptr, Instant::now())
+}
+
+/// Reverse in place from the last presented pose, including a partially opened page.
+unsafe fn transition_visibility(hwnd: HWND, panel: &mut Panel, closing: bool) {
+    if panel.closing == closing {
+        return;
+    }
+    panel.closing = closing;
+    if closing && !panel.animate_visibility {
+        let _ = DestroyWindow(hwnd);
+        return;
+    }
+    panel.collapse_from = panel.genie.presented();
+    panel.anim_start = if panel.animate_visibility {
+        Instant::now()
+    } else {
+        Instant::now() - GENIE_DURATION
+    };
+    panel.animating = true;
+    if panel.dragging {
+        panel.dragging = false;
+        let _ = ReleaseCapture();
+    }
+    render_frame(panel, false, Instant::now());
+    wake_owner(panel);
+    if !closing && IsWindowVisible(hwnd).as_bool() {
+        let _ = SetForegroundWindow(hwnd);
+    }
 }
 
 unsafe fn handle_press(hwnd: HWND, panel: &mut Panel, x: f32, y: f32) {
@@ -1915,14 +1938,17 @@ unsafe fn handle_press(hwnd: HWND, panel: &mut Panel, x: f32, y: f32) {
         PanelAction::StartVolumeDrag => {
             panel.dragging = true;
             let _ = SetCapture(hwnd);
-            apply_slider(panel, &lay, x);
+            apply_slider(panel, &lay, x, y);
             render(panel);
         }
         _ => {}
     }
 }
 
-unsafe fn apply_slider(panel: &mut Panel, lay: &Layout, x: f32) {
+unsafe fn apply_slider(panel: &mut Panel, lay: &Layout, x: f32, y: f32) {
+    let Some((x, _)) = panel.genie.source_point(x, y) else {
+        return;
+    };
     let bar = lay.vol_bar;
     let level = ((x - bar.left) / (bar.right - bar.left)).clamp(0.0, 1.0);
     if let Some(audio) = &panel.audio {
@@ -1941,7 +1967,7 @@ unsafe fn handle_release(hwnd: HWND, panel: &mut Panel, x: f32, y: f32) {
         panel.dragging = false;
         let _ = ReleaseCapture();
         // Ensure the final slider position is painted after the drag ends.
-        apply_slider(panel, &layout(panel.width, panel.height, panel.dpi), x);
+        apply_slider(panel, &layout(panel.width, panel.height, panel.dpi), x, y);
         render(panel);
         return;
     }
@@ -1951,13 +1977,10 @@ unsafe fn handle_release(hwnd: HWND, panel: &mut Panel, x: f32, y: f32) {
 
 fn action_at(panel: &Panel, x: f32, y: f32) -> PanelAction {
     let lay = layout(panel.width, panel.height, panel.dpi);
-    let y = content_pointer_y(
-        y,
-        panel.anim_start.elapsed().as_secs_f32(),
-        panel.view_anim_start.elapsed().as_secs_f32(),
-        panel.view_direction,
-        panel.dpi,
-    );
+    let Some((x, y)) = panel.genie.source_point(x, y) else {
+        return PanelAction::None;
+    };
+    let y = y - panel.presented_view_offset.get();
     match panel.view {
         PanelView::Main => main_action_at(&lay, x, y),
         PanelView::Audio => audio_action_at(
@@ -2307,8 +2330,15 @@ unsafe fn set_panel_view(hwnd: HWND, panel: &mut Panel, view: PanelView) {
             );
             return;
         }
+        panel.genie.resize(width_i, height_i);
     }
     let switching_page = panel.view != view;
+    if switching_page {
+        // An inner page has its own layout and transition; the opener is complete.
+        panel.anim_start = Instant::now() - GENIE_DURATION;
+    }
+    panel.animating =
+        !panel.reduced_motion && (switching_page || panel.anim_start.elapsed() < GENIE_DURATION);
     panel.view_direction = view_switch_direction(panel.view, view);
     panel.view = view;
     panel.width = width_i as f32;
@@ -2328,7 +2358,7 @@ unsafe fn set_panel_view(hwnd: HWND, panel: &mut Panel, view: PanelView) {
 unsafe fn handle_move(panel: &mut Panel, x: f32, y: f32) {
     let lay = layout(panel.width, panel.height, panel.dpi);
     if panel.dragging {
-        apply_slider(panel, &lay, x);
+        apply_slider(panel, &lay, x, y);
         render(panel);
         return;
     }
@@ -2339,14 +2369,16 @@ unsafe fn handle_move(panel: &mut Panel, x: f32, y: f32) {
     }
 }
 
-/// Open the panel (or, if it's already up, this is a no-op — `toggle` handles the
-/// close path). Anchors above the dock button, centered on it and clamped on-screen.
-unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
+/// Prepare the card and its first frame while its window is still hidden.
+unsafe fn create_panel(
+    dock_hwnd: HWND,
+    anchor_cx: i32,
+    anchor_top: i32,
+    button_width: i32,
+    animate_open: bool,
+) -> Option<HWND> {
     RENDER_ERROR_POSTED.store(false, Ordering::Relaxed);
-    let instance: HINSTANCE = match GetModuleHandleW(None) {
-        Ok(module) => module.into(),
-        Err(_) => return,
-    };
+    let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
     let class_name = w!("FeatherDockControlCenter");
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -2388,7 +2420,7 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         y = crate::geometry::fit_axis(y, height, info.rcWork.top, info.rcWork.bottom, margin);
     }
 
-    let Ok(hwnd) = CreateWindowExW(
+    let hwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
         class_name,
         w!("FeatherDock 控制中心"),
@@ -2401,9 +2433,8 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         None,
         instance,
         None,
-    ) else {
-        return;
-    };
+    )
+    .ok()?;
 
     let shared = crate::dock_shared_gpu(dock_hwnd);
     let glass = match Glass::new(
@@ -2417,7 +2448,7 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         Err(error) => {
             crate::error_log::write("控制中心 GPU 初始化失败", &error);
             let _ = DestroyWindow(hwnd);
-            return;
+            return None;
         }
     };
 
@@ -2427,7 +2458,7 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
             Err(error) => {
                 crate::error_log::write("控制中心字体初始化失败", &error);
                 let _ = DestroyWindow(hwnd);
-                return;
+                return None;
             }
         };
 
@@ -2473,25 +2504,25 @@ unsafe fn open(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
         hovered: PanelAction::None,
         dragging: false,
         reduced_motion: crate::dock_layout(dock_hwnd).reduce_motion,
-        anim_start: if crate::dock_layout(dock_hwnd).reduce_motion {
-            Instant::now() - Duration::from_secs(1)
-        } else {
+        genie: PanelGenie::new(width, height, anchor_cx - x, button_width),
+        animate_visibility: animate_open,
+        closing: false,
+        collapse_from: 1.0,
+        animating: animate_open,
+        presented_view_offset: Cell::new(0.0),
+        anim_start: if animate_open {
             Instant::now()
-        },
-        view_anim_start: if crate::dock_layout(dock_hwnd).reduce_motion {
-            Instant::now() - Duration::from_secs(1)
         } else {
-            Instant::now()
+            Instant::now() - GENIE_DURATION
         },
+        view_anim_start: Instant::now() - Duration::from_secs(1),
         view_direction: 1.0,
     }));
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, panel as isize);
     PANEL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
     render(&*panel);
-    let _ = ShowWindow(hwnd, SW_SHOW);
-    let _ = SetForegroundWindow(hwnd);
-    wake_owner(&*panel);
+    Some(hwnd)
 }
 
 /// Build the brush + text formats for the main view and subpanels.
@@ -2616,22 +2647,42 @@ pub unsafe fn shutdown() {
 
 /// Toggle the control center anchored above a dock button. Closes it if open;
 /// otherwise opens it (unless we *just* closed it via click-away, to avoid flicker).
-pub unsafe fn toggle(dock_hwnd: HWND, anchor_cx: i32, anchor_top: i32) {
+pub unsafe fn toggle(
+    dock_hwnd: HWND,
+    anchor_cx: i32,
+    anchor_top: i32,
+    button_width: i32,
+    animate_open: bool,
+) {
+    // Deactivation can precede this button's mouse-up; consume that dismissal once,
+    // whether its transition is still in flight or has already destroyed the HWND.
+    if suppress_dock_toggle(
+        CLICK_AWAY_CLOSED_TICK.swap(0, Ordering::Relaxed),
+        GetTickCount(),
+    ) {
+        return;
+    }
     let existing = PANEL_HWND.load(Ordering::Relaxed);
     if existing != 0 {
         let hwnd = HWND(existing as *mut c_void);
         if IsWindow(hwnd).as_bool() {
-            let _ = DestroyWindow(hwnd);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Panel;
+            if let Some(panel) = ptr.as_mut() {
+                panel.animate_visibility = animate_open;
+                transition_visibility(hwnd, panel, !panel.closing);
+            }
             return;
         }
     }
-    let closed_tick = CLICK_AWAY_CLOSED_TICK.load(Ordering::Relaxed);
-    if suppress_dock_toggle(closed_tick, GetTickCount()) {
-        CLICK_AWAY_CLOSED_TICK.store(0, Ordering::Relaxed);
-        return;
+    if let Some(hwnd) = create_panel(dock_hwnd, anchor_cx, anchor_top, button_width, animate_open) {
+        if crate::fullscreen_app_present(dock_hwnd) {
+            let _ = DestroyWindow(hwnd);
+            return;
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = PostMessageW(dock_hwnd, crate::WM_ANIMATION_WAKE, WPARAM(0), LPARAM(0));
     }
-    CLICK_AWAY_CLOSED_TICK.store(0, Ordering::Relaxed);
-    open(dock_hwnd, anchor_cx, anchor_top);
 }
 
 fn handle_wifi_password_char(panel: &mut Panel, ch: u32) -> bool {
@@ -2664,6 +2715,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Panel;
         match msg {
+            WM_NCHITTEST if !ptr.is_null() && (*ptr).closing => LRESULT(HTTRANSPARENT as isize),
+            WM_MOUSEACTIVATE if !ptr.is_null() && (*ptr).closing => {
+                LRESULT(MA_NOACTIVATEANDEAT as isize)
+            }
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_CHAR | WM_TIMER
+                if !ptr.is_null() && (*ptr).closing =>
+            {
+                LRESULT(0)
+            }
             WM_TIMER if wparam.0 == WIFI_REFRESH_TIMER => {
                 if !ptr.is_null() {
                     handle_wifi_status_refresh(hwnd, &mut *ptr);
@@ -2691,16 +2751,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_ACTIVATE => {
                 let inactive = (wparam.0 & 0xFFFF) == 0;
                 if inactive {
-                    if !ptr.is_null() {
+                    if let Some(panel) =
+                        ptr.as_mut().filter(|p| !p.closing && !p.owner.is_invalid())
+                    {
                         let next = HWND(lparam.0 as *mut c_void);
-                        let tick = if click_away_targets_dock(inactive, (*ptr).owner, next) {
-                            GetTickCount()
-                        } else {
-                            0
-                        };
+                        let to_dock = click_away_targets_dock(inactive, panel.owner, next);
+                        let tick = if to_dock { GetTickCount() } else { 0 };
                         CLICK_AWAY_CLOSED_TICK.store(tick, Ordering::Relaxed);
+                        if !to_dock && crate::fullscreen_app_present(panel.owner) {
+                            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        } else {
+                            transition_visibility(hwnd, panel, true);
+                        }
                     }
-                    let _ = DestroyWindow(hwnd);
                 }
                 LRESULT(0)
             }
@@ -2739,8 +2802,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     } else {
                         run_action(hwnd, panel, PanelAction::BackToMain);
                     }
-                } else {
-                    let _ = DestroyWindow(hwnd);
+                } else if let Some(panel) = ptr.as_mut() {
+                    transition_visibility(hwnd, panel, true);
                 }
                 LRESULT(0)
             }
@@ -2765,6 +2828,74 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_toggle_keeps_the_window_until_the_last_genie_frame() {
+        unsafe {
+            let owner = CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                None,
+                WS_OVERLAPPED,
+                0,
+                0,
+                1,
+                1,
+                HWND_MESSAGE,
+                None,
+                GetModuleHandleW(None).unwrap(),
+                None,
+            )
+            .unwrap();
+            let hwnd = create_panel(owner, 300, 700, 48, false).expect("hidden control center");
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Panel;
+            set_panel_view(hwnd, &mut *ptr, PanelView::Battery);
+            let page_height = (*ptr).height;
+            let view_end = (*ptr).view_anim_start + Duration::from_secs(1);
+            animate(hwnd, &mut *ptr, view_end);
+            assert_eq!((*ptr).genie.presented(), 0.0);
+
+            toggle(owner, 300, 700, 48, true);
+            assert!(owns_window(hwnd));
+            assert!((*ptr).closing);
+            let middle = (*ptr).anim_start + Duration::from_millis(65);
+            assert!(animate(hwnd, &mut *ptr, middle));
+            let collapse = (*ptr).genie.presented();
+            assert!((collapse - 0.5).abs() < 0.001);
+            assert!((*ptr)
+                .genie
+                .source_point(100.0, page_height - 1.0)
+                .is_some());
+            assert!((*ptr)
+                .genie
+                .source_point(100.0, page_height + 1.0)
+                .is_none());
+
+            toggle(owner, 300, 700, 48, true);
+            assert!(owns_window(hwnd));
+            assert!(!(*ptr).closing);
+            assert_eq!((*ptr).collapse_from, collapse);
+            let open_end = (*ptr).anim_start + GENIE_DURATION;
+            assert!(!animate(hwnd, &mut *ptr, open_end));
+            assert_eq!((*ptr).genie.presented(), 0.0);
+            // Some click sequences deactivate to the Dock before its mouse-up.
+            SendMessageW(hwnd, WM_ACTIVATE, WPARAM(0), LPARAM(owner.0 as isize));
+            assert!(owns_window(hwnd));
+            assert!((*ptr).closing);
+            toggle(owner, 300, 700, 48, true);
+            assert!(owns_window(hwnd));
+            assert!((*ptr).closing);
+            let end = (*ptr).anim_start + Duration::from_millis(130);
+            assert!(!animate(hwnd, &mut *ptr, end));
+            assert!(!IsWindow(hwnd).as_bool());
+            assert!(!animate_frame());
+            let plain = create_panel(owner, 300, 700, 48, false).unwrap();
+            toggle(owner, 300, 700, 48, false);
+            assert!(!IsWindow(plain).as_bool());
+            DestroyWindow(owner).unwrap();
+        }
+    }
 
     #[test]
     fn control_center_uses_shared_frame_loop_instead_of_animation_timer() {
@@ -3025,19 +3156,25 @@ mod tests {
     fn animated_content_hit_testing_uses_the_rendered_position() {
         let (width, height) = panel_size(PanelView::Main, 1.5);
         let lay = layout(width, height, 1.5);
-        let open_elapsed = ANIM_SECS * 0.4;
-        let view_elapsed = ANIM_SECS * 0.3;
-        let translation = content_translation_y(open_elapsed, view_elapsed, 1.0, 1.5);
-        let visual_x = lay.audio_button.left + 4.0;
-        let visual_y = lay.audio_button.top + 4.0 + translation;
-        let content_y = content_pointer_y(visual_y, open_elapsed, view_elapsed, 1.0, 1.5);
-
-        assert!((content_y - (lay.audio_button.top + 4.0)).abs() < 1e-4);
-        assert_eq!(
-            main_action_at(&lay, visual_x, content_y),
-            PanelAction::ShowAudioPanel
-        );
-        assert_eq!(content_translation_y(ANIM_SECS, ANIM_SECS, 1.0, 1.5), 0.0);
+        let genie = PanelGenie::new(width as i32, height as i32, 30, 56);
+        let offset = view_content_offset_y(ANIM_SECS * 0.3, 1.0, 1.5);
+        for collapse in [0.0, 0.125, 0.6] {
+            let visual = genie.project_test_point(
+                collapse,
+                lay.audio_button.left + 4.0,
+                lay.audio_button.top + 4.0 + offset,
+            );
+            let (x, y) = genie.source_point(visual.0, visual.1).unwrap();
+            assert_eq!(
+                main_action_at(&lay, x, y - offset),
+                PanelAction::ShowAudioPanel
+            );
+            let slider_x = (lay.vol_bar.left + lay.vol_bar.right) * 0.5;
+            let slider_y = (lay.vol_bar.top + lay.vol_bar.bottom) * 0.5;
+            let visual = genie.project_test_point(collapse, slider_x, slider_y + offset);
+            let (x, _) = genie.source_point(visual.0, visual.1).unwrap();
+            assert!((x - slider_x).abs() < 0.001);
+        }
     }
 
     #[test]
